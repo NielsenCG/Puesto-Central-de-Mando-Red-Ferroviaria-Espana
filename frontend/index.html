@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Centro de Control Ferroviario IA</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=VT323&family=Oswald:wght@500;700&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <link rel="stylesheet" href="/static/css/retro.css">
+</head>
+<body>
+<div class="crt"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo-block"><span>CC</span></div>
+    <div>
+      <div class="brand-title">CENTRO DE CONTROL FERROVIARIO</div>
+      <div class="brand-sub">RED FERROVIARIA ESPAÑOLA · SUPERVISIÓN ASISTIDA POR IA</div>
+    </div>
+  </div>
+  <div class="status-lamps">
+    <div class="lamp" id="lamp-data"><i></i><span>DATOS</span></div>
+    <div class="lamp" id="lamp-ai"><i></i><span>AGENTE</span></div>
+    <div class="lamp" id="lamp-alert"><i></i><span>ALERTAS</span></div>
+    <div class="mode-tag" id="mode-tag">----</div>
+  </div>
+  <div class="clock-wrap">
+    <canvas id="clock" width="86" height="86" aria-label="Reloj de estación"></canvas>
+    <div class="digital">
+      <div id="clock-time" class="flapline">--:--:--</div>
+      <div id="clock-date" class="small-amber">--</div>
+    </div>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button class="tab active" data-tab="general">01 · PANEL GENERAL</button>
+  <button class="tab" data-tab="material">02 · MATERIAL RODANTE</button>
+  <button class="tab" data-tab="incidencias">03 · INCIDENCIAS Y PREDICCIÓN</button>
+  <button class="tab" data-tab="consulta">04 · CONSULTA</button>
+  <button class="tab" data-tab="monitor">05 · MONITORIZACIÓN</button>
+</nav>
+
+<!-- =============================================================== PANEL GENERAL -->
+<main id="tab-general" class="tab-page active">
+  <section class="kpis" id="kpis"></section>
+
+  <div class="grid-general">
+    <section class="panel map-panel">
+      <h2 class="panel-head"><span>MAPA DE CIRCULACIÓN</span><span class="legend">
+        <b class="dot g"></b>&lt;5' <b class="dot a"></b>5-14' <b class="dot r"></b>≥15' <b class="tri"></b>incidencia</span></h2>
+      <div id="map"></div>
+      <div class="map-filters">
+        <label><input type="checkbox" id="f-cerc" checked> Cercanías</label>
+        <label><input type="checkbox" id="f-ld" checked> Larga/Media distancia</label>
+        <label><input type="checkbox" id="f-onlydelay"> Solo retrasados</label>
+      </div>
+    </section>
+
+    <section class="panel board-panel">
+      <h2 class="panel-head board-head"><span>LLEGADAS CON RETRASO</span><span class="blink-dot"></span></h2>
+      <div class="board" id="board-delays"></div>
+    </section>
+
+    <section class="panel">
+      <h2 class="panel-head alert-head"><span>⚠ ALERTAS DEL CENTINELA</span><span id="alert-count" class="badge">0</span></h2>
+      <div id="alerts-list" class="list scroll"></div>
+    </section>
+
+    <section class="panel">
+      <h2 class="panel-head"><span>ZONAS CON MAYOR INCIDENCIA</span><span class="hint">índice 0-100</span></h2>
+      <div id="zones-bars" class="bars"></div>
+    </section>
+
+    <section class="panel">
+      <h2 class="panel-head"><span>PUNTUALIDAD POR PRODUCTO</span></h2>
+      <div id="products-board" class="board compact"></div>
+    </section>
+
+    <section class="panel span-2">
+      <h2 class="panel-head"><span>EVOLUCIÓN DE LA RED</span><span class="hint">últimas horas</span></h2>
+      <canvas id="trend-chart" height="150"></canvas>
+      <div class="chart-legend"><b class="sw amber"></b>trenes retrasados ≥5' <b class="sw red"></b>retraso mediano ×5</div>
+    </section>
+  </div>
+</main>
+
+<!-- =============================================================== MATERIAL -->
+<main id="tab-material" class="tab-page">
+  <div class="grid-two">
+    <section class="panel">
+      <h2 class="panel-head"><span>SEGUIMIENTO DE UNIDADES</span>
+        <input id="unit-search" class="retro-input" placeholder="UNIDAD / SERIE (p.ej. 103)" maxlength="10"></h2>
+      <div class="board scroll" id="board-units"></div>
+    </section>
+    <section class="panel">
+      <h2 class="panel-head"><span>FICHA DE UNIDAD</span></h2>
+      <div id="unit-detail" class="detail"><p class="muted">Selecciona una unidad para ver su recorrido, eventos y riesgo de avería.</p></div>
+    </section>
+    <section class="panel">
+      <h2 class="panel-head alert-head"><span>UNIDADES CON MÁS AVERÍAS / EVENTOS (14 DÍAS)</span></h2>
+      <div class="board" id="board-unit-ranking"></div>
+    </section>
+    <section class="panel">
+      <h2 class="panel-head"><span>PREDICCIÓN DE AVERÍAS · PRÓXIMAS 4 H DE SERVICIO</span></h2>
+      <div class="board" id="board-failures"></div>
+    </section>
+    <section class="panel span-2">
+      <h2 class="panel-head"><span>FIABILIDAD POR SERIE</span><span class="hint">eventos por 100 h de servicio</span></h2>
+      <div id="series-bars" class="bars columns"></div>
+    </section>
+  </div>
+</main>
+
+<!-- =============================================================== INCIDENCIAS -->
+<main id="tab-incidencias" class="tab-page">
+  <div class="grid-two">
+    <section class="panel">
+      <h2 class="panel-head"><span>INCIDENCIAS ACTIVAS</span>
+        <label class="small-amber"><input type="checkbox" id="inc-all"> incluir accesibilidad/avisos</label></h2>
+      <div id="incidents-list" class="list scroll tall"></div>
+    </section>
+    <section class="panel">
+      <h2 class="panel-head alert-head"><span>ANÁLISIS DE LA INCIDENCIA</span></h2>
+      <div id="incident-analysis" class="detail scroll tall"><p class="muted">Selecciona una incidencia: causa probable,
+        evidencias, estimación de impacto sobre el resto de trenes y protocolo aplicable.</p></div>
+    </section>
+    <section class="panel">
+      <h2 class="panel-head"><span>RIESGO DE RETRASO SEVERO · PRÓXIMOS 30'</span><span class="hint" id="model-status"></span></h2>
+      <div class="board" id="board-pred"></div>
+    </section>
+    <section class="panel">
+      <h2 class="panel-head"><span>PREVISIÓN POR ZONA · PRÓXIMA HORA</span></h2>
+      <div class="board" id="board-zone-forecast"></div>
+    </section>
+    <section class="panel span-2">
+      <h2 class="panel-head"><span>CAUSAS DE LAS INCIDENCIAS ACTIVAS</span><span class="hint">perfil de impacto calibrado</span></h2>
+      <div id="causes-board" class="board compact"></div>
+    </section>
+  </div>
+</main>
+
+<!-- =============================================================== CONSULTA -->
+<main id="tab-consulta" class="tab-page">
+  <div class="grid-chat">
+    <section class="panel chat-panel">
+      <h2 class="panel-head"><span>TERMINAL DE CONSULTA · JEFE DE CIRCULACIÓN VIRTUAL</span><span class="hint" id="engine-tag"></span></h2>
+      <div id="chat-log" class="chat-log"></div>
+      <form id="chat-form" class="chat-form" autocomplete="off">
+        <span class="prompt">&gt;</span>
+        <input id="chat-input" maxlength="1000" placeholder="Escribe tu consulta en lenguaje natural…">
+        <button type="submit" class="retro-btn">ENVIAR</button>
+      </form>
+    </section>
+    <aside class="panel">
+      <h2 class="panel-head"><span>CONSULTAS SUGERIDAS</span></h2>
+      <div class="suggestions" id="suggestions"></div>
+      <h2 class="panel-head mt"><span>LÍMITES DEL ASISTENTE</span></h2>
+      <ul class="rules">
+        <li>Solo lectura: no ejecuta ni autoriza acciones sobre la circulación.</li>
+        <li>Solo temas de la red ferroviaria.</li>
+        <li>Cita la documentación con [fuente: …].</li>
+        <li>Enmascara datos personales.</li>
+        <li>Datos de fuentes públicas: uso informativo.</li>
+      </ul>
+      <h2 class="panel-head mt"><span>BASE DOCUMENTAL</span></h2>
+      <div id="docs-list" class="list small"></div>
+    </aside>
+  </div>
+</main>
+
+<!-- =============================================================== MONITOR -->
+<main id="tab-monitor" class="tab-page">
+  <section class="kpis" id="mon-kpis"></section>
+  <div class="grid-two">
+    <section class="panel">
+      <h2 class="panel-head"><span>INGESTA DE DATOS POR FUENTE</span></h2>
+      <div class="board" id="board-ingest"></div>
+    </section>
+    <section class="panel">
+      <h2 class="panel-head"><span>AGENTES Y MODELO DE LENGUAJE</span></h2>
+      <div class="board" id="board-llm"></div>
+    </section>
+    <section class="panel">
+      <h2 class="panel-head"><span>HERRAMIENTAS Y GUARDRAILS</span></h2>
+      <div class="board" id="board-tools"></div>
+    </section>
+    <section class="panel">
+      <h2 class="panel-head alert-head"><span>ERRORES RECIENTES</span></h2>
+      <div id="errors-list" class="list scroll"></div>
+    </section>
+    <section class="panel span-2">
+      <h2 class="panel-head"><span>ENLACES</span></h2>
+      <p class="links"><a id="lnk-grafana" target="_blank" rel="noopener">GRAFANA</a> · <a id="lnk-prom" target="_blank" rel="noopener">PROMETHEUS</a>
+        · <a href="/metrics" target="_blank">/metrics</a> · <a href="/docs" target="_blank">API /docs</a></p>
+    </section>
+  </div>
+</main>
+
+<footer class="ticker-wrap">
+  <div class="ticker-label">ÚLTIMA HORA</div>
+  <div class="ticker"><div class="ticker-move" id="ticker">CARGANDO INFORMACIÓN DE LA RED…</div></div>
+</footer>
+<div class="attribution" id="attribution"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script src="/static/js/board.js"></script>
+<script src="/static/js/app.js"></script>
+</body>
+</html>

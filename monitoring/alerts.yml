@@ -1,0 +1,36 @@
+groups:
+  - name: centro-control
+    rules:
+      - alert: DatosDesactualizados
+        expr: max(cc_data_age_seconds) > 300
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "La ingesta lleva más de 5 minutos sin datos válidos ({{ $labels.source }})"
+
+      - alert: IngestaConErrores
+        expr: sum(rate(cc_ingest_runs_total{status="error"}[10m])) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Fallos repetidos en la ingesta de datos"
+
+      - alert: ErroresHTTP5xx
+        expr: sum(rate(cc_http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(cc_http_requests_total[5m])), 1e-9) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Más del 5 % de las peticiones devuelven 5xx"
+
+      - alert: LatenciaLLMAlta
+        expr: histogram_quantile(0.95, sum by (le) (rate(cc_llm_request_seconds_bucket[10m]))) > 60
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p95 de latencia del LLM por encima de 60 s"
+
+      - alert: PicoDeGuardrails
+        expr: sum(increase(cc_guardrail_events_total{reason=~"inyeccion|orden_operativa"}[10m])) > 10
+        labels: { severity: info }
+        annotations:
+          summary: "Muchos intentos de inyección u órdenes operativas en 10 minutos"

@@ -1,0 +1,9 @@
+# Dependencias de ejecución (versiones mínimas probadas; ver requirements-dev.txt para desarrollo)
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30
+httpx>=0.27
+pydantic>=2.8,<3
+pydantic-settings>=2.4
+prometheus-client>=0.20
+numpy>=2.0
+anthropic>=2.17

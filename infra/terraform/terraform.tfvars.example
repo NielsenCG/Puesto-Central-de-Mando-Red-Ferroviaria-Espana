@@ -1,0 +1,7 @@
+# Copia a terraform.tfvars (ignorado por git). Los secretos, mejor como variables de entorno:
+#   export TF_VAR_grafana_admin_password='...'
+#   export TF_VAR_anthropic_api_key='...'
+data_mode = "live"
+llm_mode  = "auto"
+# docker_host = "npipe:////./pipe/docker_engine"   # Docker Desktop en Windows
+# app_image   = "ghcr.io/<usuario>/<repo>:latest"   # imagen publicada por el workflow de CD

@@ -1,0 +1,30 @@
+[project]
+name = "centro-control-ferroviario-ia"
+version = "1.0.0"
+description = "Centro de control ferroviario asistido por IA agéntica para la red española (datos abiertos, RAG, predicción)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+extend-exclude = [".venv", "data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = [
+  "E501",    # las líneas largas se controlan con line-length; textos en español
+  "RUF001",  # caracteres ambiguos (·, ×, –) intencionados en textos de UI
+  "RUF002",
+  "RUF003",
+  "SIM108",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]

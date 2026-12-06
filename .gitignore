@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Datos locales (se regeneran: histórico SQLite de la ingesta)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# Secretos y configuración local
+.env
+.env.*
+!.env.example
+
+# Terraform
+infra/terraform/.terraform/
+infra/terraform/*.tfstate
+infra/terraform/*.tfstate.*
+infra/terraform/.terraform.lock.hcl
+infra/terraform/terraform.tfvars
+
+# Editores / SO
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
