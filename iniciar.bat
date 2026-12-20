@@ -16,8 +16,13 @@ rem Borramos estas variables porque las de otra instalacion (conda) pueden dar f
 set "PYTHONHOME="
 set "PYTHONPATH="
 set "PYTHONUTF8=1"
-set "PYTHON=.venv\Scripts\python.exe"
-set "INSTALADO=.venv\.requirements_instalados.txt"
+
+rem Windows no deja usar rutas de mas de 260 caracteres y la libreria de Claude tiene nombres
+rem muy largos. Si la carpeta del proyecto pasa de 80 el entorno se crea en una mas corta
+set "ENTORNO=.venv"
+if not "%CD:~80,1%"=="" if defined LOCALAPPDATA set "ENTORNO=%LOCALAPPDATA%\Trenes_venv"
+set "PYTHON=%ENTORNO%\Scripts\python.exe"
+set "INSTALADO=%ENTORNO%\.requirements_instalados.txt"
 if not defined PORT set "PORT=8000"
 
 for %%F in (requirements.txt app\__main__.py app\main.py frontend\index.html knowledge_base) do if not exist "%%F" (
@@ -27,14 +32,14 @@ for %%F in (requirements.txt app\__main__.py app\main.py frontend\index.html kno
 
 rem 1. Entorno virtual
 if /i "%~1"=="instalar" goto :borrar
-if not exist ".venv" goto :crear
+if not exist "%ENTORNO%" goto :crear
 call :probar "%PYTHON%" && goto :dependencias
-echo El entorno .venv no funciona: el Python con el que se creo ya no esta. Se rehace.
+echo El entorno virtual no funciona: el Python con el que se creo ya no esta. Se rehace.
 
 :borrar
-if exist ".venv" rmdir /s /q ".venv"
-if exist ".venv" (
-    echo ERROR: no se pudo borrar .venv. Cierra los programas que lo usen y repite.
+if exist "%ENTORNO%" rmdir /s /q "%ENTORNO%"
+if exist "%ENTORNO%" (
+    echo ERROR: no se pudo borrar "%ENTORNO%". Cierra los programas que lo usen y repite.
     goto :error
 )
 
@@ -47,8 +52,8 @@ if not defined PY_CMD (
     echo marcando "Add python.exe to PATH" y repite.
     goto :error
 )
-echo [1/3] Creando .venv con %PY_CMD% ...
-%PY_CMD% -m venv .venv || goto :error
+echo [1/3] Creando "%ENTORNO%" con %PY_CMD% ...
+%PY_CMD% -m venv "%ENTORNO%" || goto :error
 
 rem 2. Dependencias, se instalan si cambia requirements.txt o falta alguna
 :dependencias
@@ -57,7 +62,7 @@ echo [2/3] Instalando dependencias, puede tardar unos minutos ...
 "%PYTHON%" -m pip --version >nul 2>nul || "%PYTHON%" -m ensurepip --upgrade >nul
 "%PYTHON%" -m pip install --disable-pip-version-check -q -r requirements.txt
 if errorlevel 1 (
-    echo ERROR: no se pudieron instalar. Revisa la conexion a internet y repite.
+    echo ERROR: no se pudieron instalar, el motivo sale justo encima. Revisa la conexion a internet y repite.
     goto :error
 )
 rem Si a un paquete le faltan archivos pip no se da cuenta, por eso se reinstala todo

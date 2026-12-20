@@ -27,6 +27,8 @@ Necesitamos tener Python 3.11 o superior.
 
 En Windows basta con hacer doble clic en `iniciar.bat`. Si falta el entorno virtual, las dependencias, la carpeta `data/` o el `.env` los crea, después arranca el servidor y abre el navegador. Si el `.venv` no funciona, por ejemplo porque se ha desinstalado el Python con el que se creó, lo vuelve a crear. Si no hay Python pregunta si queremos instalarlo con `winget`, y si cambia `requirements.txt` vuelve a instalar las dependencias.
 
+Windows no admite rutas de más de 260 caracteres y algunas dependencias tienen nombres muy largos. Por eso, si la carpeta del proyecto tiene una ruta de más de 80 caracteres, como pasa al descargar el ZIP de GitHub, el entorno virtual se crea en `%LOCALAPPDATA%\Trenes_venv` en vez de en `.venv`.
+
 ```powershell
 .\iniciar.bat            # usa datos reales y si las APIs no responden el simulador
 .\iniciar.bat demo       # usa el simulador, no hace falta internet ni clave
