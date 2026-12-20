@@ -1,0 +1,49 @@
+# Arranca solo Prometheus y Grafana, se usa cuando la aplicación se arranca con iniciar.bat o python -m app.
+# Si quieres que la aplicación también esté en Docker usa docker-compose.yml
+#
+# Arrancar: docker compose -f docker-compose.monitoring.yml up -d (o monitorizacion.bat)
+# Parar: docker compose -f docker-compose.monitoring.yml down
+#
+# Prometheus: http://localhost:9390
+# Grafana: http://localhost:3300 (se puede ver sin contraseña, para editar usuario admin y GRAFANA_ADMIN_PASSWORD)
+# Prometheus obtiene las métricas de la aplicación en host.docker.internal:8000/metrics
+name: centro-control-monitorizacion
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./monitoring/prometheus.local.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prom-data:/prometheus
+    extra_hosts:
+      # En Docker Desktop ya existe pero en Linux hay que ponerlo
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${PROMETHEUS_PORT:-9390}:9090"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-cambia-esta-clave}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/centro-control.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "${GRAFANA_PORT:-3300}:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  prom-data:
+  grafana-data:

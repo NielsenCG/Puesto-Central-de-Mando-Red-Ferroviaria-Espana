@@ -9,12 +9,12 @@ venv/
 htmlcov/
 *.egg-info/
 
-# Datos locales (se regeneran: histórico SQLite de la ingesta)
+# Bases de datos, se vuelven a crear al arrancar
 data/*.db
 data/*.db-wal
 data/*.db-shm
 
-# Secretos y configuración local
+# Claves y configuración
 .env
 .env.*
 !.env.example
@@ -26,8 +26,11 @@ infra/terraform/*.tfstate.*
 infra/terraform/.terraform.lock.hcl
 infra/terraform/terraform.tfvars
 
-# Editores / SO
+# Editores y sistema operativo
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Archivos temporales de Word
+~$*

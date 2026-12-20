@@ -1,6 +1,8 @@
-# Pila completa: aplicación + Prometheus + Grafana.
-#   docker compose up --build -d
-# UI: http://localhost:8000 · Prometheus: http://localhost:9090 · Grafana: http://localhost:3000 (admin / ver GRAFANA_ADMIN_PASSWORD)
+# Arranca la aplicación, Prometheus y Grafana con: docker compose up --build -d
+# Aplicación: http://localhost:8000
+# Prometheus: http://localhost:9390
+# Grafana: http://localhost:3300 (usuario admin, contraseña en GRAFANA_ADMIN_PASSWORD)
+# No usamos los puertos 3000 y 9090 para que no coincidan con otros proyectos, se cambian con GRAFANA_PORT y PROMETHEUS_PORT
 services:
   app:
     build: .
@@ -10,8 +12,8 @@ services:
         required: false
     environment:
       DATA_MODE: ${DATA_MODE:-live}
-      GRAFANA_URL: http://localhost:3000
-      PROMETHEUS_URL: http://localhost:9090
+      GRAFANA_URL: http://localhost:${GRAFANA_PORT:-3300}
+      PROMETHEUS_URL: http://localhost:${PROMETHEUS_PORT:-9390}
     ports:
       - "8000:8000"
     volumes:
@@ -28,7 +30,7 @@ services:
       - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prom-data:/prometheus
     ports:
-      - "9090:9090"
+      - "${PROMETHEUS_PORT:-9390}:9090"
     depends_on:
       - app
     restart: unless-stopped
@@ -46,7 +48,7 @@ services:
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana-data:/var/lib/grafana
     ports:
-      - "3000:3000"
+      - "${GRAFANA_PORT:-3300}:3000"
     depends_on:
       - prometheus
     restart: unless-stopped

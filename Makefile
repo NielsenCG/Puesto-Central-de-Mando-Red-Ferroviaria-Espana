@@ -1,4 +1,4 @@
-.PHONY: install dev demo run test lint format docker-up docker-down
+.PHONY: install dev demo run test lint format docker-up docker-down monitoring-up monitoring-down
 
 PY ?= python
 
@@ -28,3 +28,10 @@ docker-up:
 
 docker-down:
 	docker compose down
+
+# Solo Prometheus y Grafana, la aplicación se arranca aparte
+monitoring-up:
+	docker compose -f docker-compose.monitoring.yml up -d
+
+monitoring-down:
+	docker compose -f docker-compose.monitoring.yml down

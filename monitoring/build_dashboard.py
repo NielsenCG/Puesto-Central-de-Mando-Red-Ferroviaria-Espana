@@ -1,7 +1,4 @@
-"""Genera monitoring/grafana/dashboards/centro-control.json (dashboard de Grafana versionado como código).
-
-Uso: python monitoring/build_dashboard.py
-"""
+"""Crea el dashboard de Grafana centro-control.json, se ejecuta con: python monitoring/build_dashboard.py"""
 
 from __future__ import annotations
 

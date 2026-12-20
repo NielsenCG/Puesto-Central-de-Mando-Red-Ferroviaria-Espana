@@ -1,165 +1,141 @@
-# Arquitectura y metodología
+# Arquitectura y funcionamiento
 
 ## 1. Flujo de datos
 
-Cada `POLL_INTERVAL_S` (60 s por defecto) el bucle de ingesta de `services/network.py`:
+Cada 60 segundos (`POLL_INTERVAL_S`) el bucle de `red.py` hace lo siguiente:
 
-1. **Descarga** (`data/sources/public_apis.py`): Trenalia `/trains`, `/incidents`, `/alerts`, `/risks` y
-   RadarDeTrenes `/fleet`. Cada fuente se aísla: si una falla, el ciclo continúa con las demás y la fuente se
-   marca en error en las métricas (`cc_ingest_runs_total{status="error"}`, `cc_data_age_seconds`).
-2. **Limpieza** (`data/cleaning.py`):
-   - Fusión de trenes por código. RadarDeTrenes aporta posición y unidades (`rollingStock`); el retraso
-     oficial de Renfe en Trenalia prevalece si existe.
-   - Descarte de coordenadas fuera de la Península y Baleares, retrasos acotados a [-15, 720] min y nombres
-     de producto normalizados a grupos (`ave`, `cercanias`, `md`…).
-   - Asignación de zona operativa: núcleo de Cercanías o región, por cercanía a 25 nodos.
-   - Incidencias: se descartan las caducadas y se clasifican por causa con reglas sobre texto sin acentos
-     (arrollamiento, robo de cable, meteorología, avería de material, avería de infraestructura, obras,
-     operativa, accesibilidad, informativa). Las palabras que casan se guardan como evidencia. La severidad
-     (1–3) combina el nivel del aviso, la del servicio y palabras como "interrumpida" o "suspendida".
-3. **Persistencia** (`data/store.py`, SQLite WAL): instantáneas agregadas, observación por tren,
-   observación por unidad, eventos de unidad, histórico de incidencias y alertas. Se purgan los datos más
-   antiguos de `HISTORY_RETENTION_DAYS`.
-4. **Analítica**, **alertas** y **caché** de resultados para la API (las peticiones no recalculan nada).
+1. Descarga los datos (`fuentes.py`). De Trenalia usamos `/trains`, `/incidents`, `/alerts` y `/risks` y de RadarDeTrenes `/fleet`. Si una fuente falla se continúa con las demás y el error se guarda en las métricas (`cc_ingest_runs_total{status="error"}` y `cc_data_age_seconds`).
+2. Limpia los datos (`limpieza.py`).
+   - Une los trenes de las dos fuentes por su código. La posición y las unidades (`rollingStock`) son de RadarDeTrenes, y si Trenalia tiene el retraso oficial de Renfe usamos ese.
+   - Elimina las coordenadas que están fuera de la Península y Baleares, limita los retrasos entre -15 y 720 minutos y agrupa los productos (`ave`, `cercanias`, `md`…).
+   - Asigna una zona a cada tren, que puede ser un núcleo de Cercanías o una región, según cuál de los 25 nodos esté más cerca.
+   - Elimina las incidencias caducadas y clasifica las demás por su causa: arrollamiento, robo de cable, meteorología, avería de material, avería de infraestructura, obras, operativa, accesibilidad o informativa. Para saber la causa busca palabras en el texto sin tildes y guarda las que ha encontrado como pruebas. La gravedad va de 1 a 3 y depende del nivel del aviso, del nivel del servicio y de palabras como "interrumpida" o "suspendida".
+3. Guarda los datos en SQLite (`bd.py`). Se guarda un resumen de la red, las observaciones de cada tren y de cada unidad, los eventos de las unidades, las incidencias y las alertas. Los datos con más días que `HISTORY_RETENTION_DAYS` se borran.
+4. Calcula los análisis y las alertas y los deja en memoria. Así las peticiones a la API no tienen que volver a calcular nada.
 
-El modo demo usa `data/sources/simulator.py`. Genera datos crudos con el mismo formato que las APIs, que
-pasan por la misma limpieza. Simula 22 corredores, incidencias con causas y duraciones realistas,
-fragilidad oculta por unidad y degradación progresiva antes de una avería, de modo que los modelos tengan
-señal que aprender. Al arrancar genera 8 h de histórico.
+### Posiciones en tiempo real
 
-## 2. Detección de anomalías (`analytics/anomalies.py`)
+Entre un ciclo y otro hay un segundo bucle (`bucle_posiciones` en `main.py`) que solo actualiza las posiciones cada 10 segundos (`POSITIONS_INTERVAL_S`). Con datos reales es una sola petición a `/fleet` de RadarDeTrenes y en el modo demo el simulador calcula dónde está cada tren en ese momento. No guarda nada en la base de datos ni vuelve a analizar, por lo que el retraso que se ve es el del último ciclo. Si las posiciones no han cambiado no se publica nada.
 
-| Señal | Regla |
+El navegador tiene una sola conexión con `/api/stream`. El servidor comprueba cada segundo si hay posiciones nuevas (evento `positions`) o si ha terminado un ciclo (evento `cycle`, que lleva el resumen de la red). Cuando llega `positions` cada tren se mueve desde donde está hasta la nueva posición, y tarda lo mismo que ha pasado desde la actualización anterior. De esta forma el movimiento es continuo aunque la fuente publique cada 20 o 30 segundos. Cuando llega `cycle` se recarga solo la pestaña que está abierta con una petición a `/api/panel/{pestaña}`.
+
+### Qué pasa si fallan las fuentes
+
+Si falla la fuente de incidencias o la de meteorología se mantienen los últimos datos durante 30 minutos como máximo. Si al arrancar no responde ninguna fuente de trenes se pasa al modo demo y cada 5 ciclos se vuelve a probar con los datos reales. Cada modo tiene su propia base de datos. Si un registro está mal se descarta y no afecta al resto.
+
+### Simulador
+
+El modo demo usa `simulador.py`, que crea los datos con el mismo formato que las APIs para que pasen por la misma limpieza. Simula 22 corredores e incidencias con causas y duraciones realistas. Además unas unidades son más frágiles que otras y se van desgastando antes de averiarse, ya que si todo fuera aleatorio los modelos no tendrían nada que aprender. Al arrancar genera 8 horas de histórico.
+
+## 2. Detección de anomalías (`anomalias.py`)
+
+| Alerta | Cuándo salta |
 |---|---|
-| Retraso atípico | z robusto (mediana/MAD) dentro del grupo de producto ≥ 3,5 y retraso ≥ 15 min. Con menos de 5 trenes en el grupo, retraso ≥ 30 min |
-| Salto de retraso | +8 min o más entre dos observaciones separadas ≤ 20 min. Se registra como evento en cada unidad del tren |
-| Retraso propagado | componente conexa de ≥ 3 trenes con ≥ 10 min a ≤ 35 km entre sí. Si no, el retraso es **puntual** |
-| Incidencia multiservicio | incidencia operativa que afecta a varias líneas o a ≥ 3 trenes en su radio |
-| Riesgo meteorológico | aviso AEMET naranja/rojo sobre zonas con circulación |
+| Retraso atípico | Comparamos el tren con los de su mismo producto usando la mediana y la MAD. Salta si el valor z es 3,5 o más y el retraso es de 15 min o más. Si hay menos de 5 trenes en el grupo salta con 30 min o más. Si el tren ya está en un retraso propagado solo tiene su propia alerta a partir de 45 min |
+| Salto de retraso | El tren gana 8 min o más entre dos observaciones separadas entre 1 y 20 min. Se guarda como evento en cada unidad del tren |
+| Retraso propagado | Hay un grupo de 3 trenes o más con 10 min o más de retraso y a 35 km o menos unos de otros. La alerta dice cuáles son los más afectados. Si el tren no está en un grupo el retraso es puntual |
+| Incidencia multiservicio | Una incidencia que afecta a la circulación de varias líneas o a 3 trenes o más dentro de su radio |
+| Riesgo meteorológico | Hay un aviso naranja o rojo de AEMET en una zona por la que circulan trenes |
 
-Las alertas tienen id determinista (p. ej. `cluster:Madrid:2026-03-02T08`) para no duplicarse entre ciclos
-y se cierran solas cuando la condición desaparece. El **agente centinela** (`agents/sentinel.py`) las
-prioriza, añade la explicación y la estimación de impacto, y adjunta el procedimiento aplicable recuperado
-del RAG con su cita.
+El id de cada alerta se crea a partir de sus datos (por ejemplo `cluster:Madrid:2026-03-02T08`) para que no se repita en cada ciclo. Se cierran solas cuando deja de cumplirse la condición, menos los saltos de retraso, que se mantienen 30 minutos porque solo ocurren una vez.
 
-## 3. Análisis de incidencias (`analytics/impact.py`)
+Después el centinela (`centinela.py`) las ordena por importancia, les añade la explicación y el impacto y busca en los protocolos el procedimiento que hay que seguir con su cita.
 
-### ¿Por qué ha ocurrido?
+## 3. Análisis de incidencias (`impacto.py`)
 
-`ImpactModel.explain` combina:
+### Por qué ha ocurrido
 
-- la causa clasificada a partir del texto oficial y sus palabras clave;
-- la duración típica de incidencias similares en ese núcleo, cuando la fuente la publica;
-- saltos de retraso recientes de unidades de material en la zona (apoyan "avería de material");
-- recurrencia: incidencias de la misma causa en la zona durante los últimos 14 días;
-- número de trenes con retraso dentro del radio de afección.
+La función `explicar()` tiene en cuenta:
 
-La confianza es **alta** cuando el texto oficial nombra la causa, **media** cuando se infiere de otras señales (aviso meteorológico activo, saltos de retraso de material en la zona) y **baja** sin evidencia textual.
+- La causa que se ha sacado del texto oficial y sus palabras clave.
+- Lo que suelen durar las incidencias parecidas en ese núcleo, si la fuente lo publica.
+- Los saltos de retraso recientes de las unidades de la zona, que pueden indicar una avería de material.
+- Si ha habido incidencias con la misma causa en la zona en los últimos 14 días.
+- El número de trenes con retraso dentro del radio de la incidencia.
 
-### Estimación para el resto de trenes
+La confianza es alta si el texto oficial dice la causa y baja si no hay ninguna pista en el texto. Es media cuando la sacamos de otros datos, por ejemplo un aviso meteorológico activo o saltos de retraso en la zona.
 
-Para cada tren a menos de 3 radios de la incidencia (radio = 15 + 15·severidad km), o listado por la fuente,
-o de la misma línea:
+### Cómo afecta al resto de trenes
+
+Se calcula para los trenes que están a menos de 3 radios de la incidencia (el radio es 15 + 15 · gravedad km), los que indica la fuente y los de la misma línea. Las fórmulas son las siguientes:
 
 ```
-retraso_extra = R_causa · f_sev · exp(−d / radio) · f_dir · f_restante
+retraso_extra = R_causa · f_grav · exp(−d / radio) · f_dir · f_restante
 probabilidad  = exp(−d / radio) · (1 si se acerca, 0,45 si se aleja)   (≥ 0,9 si la fuente lo cita; ≥ 0,6 misma línea)
 ```
 
-- `R_causa`: retraso base por causa. `f_sev` vale 0,6, 1 o 1,6 según la severidad.
-- `f_dir` vale 0,35 si el tren se aleja (se compara con su posición en el ciclo anterior).
-- `f_restante = sqrt(tiempo restante / duración)`: el efecto se atenúa a medida que la incidencia se
-  resuelve.
+- `R_causa` es el retraso base de cada causa.
+- `f_grav` vale 0,6, 1 o 1,6 según la gravedad.
+- `d` es la distancia del tren a la incidencia.
+- `f_dir` vale 0,35 si el tren se aleja. Para saberlo lo comparamos con su posición en el ciclo anterior.
+- `f_restante` es `sqrt(tiempo restante / duración)`, ya que cuanto menos le queda a la incidencia menos retraso provoca.
 
-Se informan los trenes en riesgo (probabilidad ≥ 0,5), los minutos de retraso esperados en total, la
-desagregación por producto y la hora de resolución prevista.
+Con esto mostramos los trenes en riesgo (probabilidad de 0,5 o más), los minutos de retraso que se esperan en total y por producto y la hora a la que debería acabar.
 
-**Calibración bayesiana.** `R_causa` y la duración parten de valores a priori por causa y se actualizan con
-las incidencias cerradas del histórico: exceso de retraso medio observado en su entorno, frente al retraso
-mediano de la red, y duración real. Se usa una media ponderada con el prior, que equivale a 5 observaciones:
+`R_causa` y la duración empiezan con unos valores puestos a mano para cada causa y se van actualizando con las incidencias cerradas del histórico. Para el retraso se usa lo que superaba la media de los trenes cercanos a la mediana de la red. Los valores iniciales cuentan como 5 observaciones:
 
 ```
-valor = (prior · 5 + media_observada · n) / (5 + n)
+valor = (inicial · 5 + media_observada · n) / (5 + n)
 ```
 
-## 4. Predicción de retrasos (`analytics/prediction.py`)
+## 4. Predicción de retrasos (`prediccion.py`)
 
-Objetivo: probabilidad de que un tren alcance **≥ 15 min de retraso en los próximos 30 min**.
+Calculamos la probabilidad de que un tren llegue a 15 minutos de retraso o más en los próximos 30 minutos.
 
-Regresión logística (numpy) con 11 variables: retraso actual, tendencia (Δ desde la observación previa), tipo
-de producto (alta velocidad, media distancia, cercanías), incidencia cercana y su severidad, aviso
-meteorológico, retraso medio de la zona, eventos recientes de las unidades del tren y hora punta.
+Usamos una regresión logística hecha con numpy que tiene 11 variables: el retraso actual, la tendencia desde la observación anterior, el tipo de producto (alta velocidad, media distancia o cercanías), si hay una incidencia cerca y su gravedad, si hay aviso meteorológico, el retraso de la zona, los eventos recientes de sus unidades y si es hora punta.
 
-- Arranca con **pesos a priori** razonados, para que sea útil desde el primer ciclo.
-- Cada 30 ciclos se construye un conjunto de entrenamiento con el histórico (cada observación etiquetada con
-  lo que le pasó a ese tren 30 min después). Se reentrena y se valida con **partición temporal** (último 20 %).
-  El modelo entrenado solo sustituye al a priori si su AUC no es peor (margen de 0,01). El estado se muestra
-  en la UI y en `/api/predictions`.
-- Cada predicción incluye las contribuciones de cada variable (peso × valor) como explicación.
+- Empieza con unos pesos puestos a mano para que funcione desde el primer ciclo.
+- Se entrena en el primer ciclo y después cada 30, con los últimos 2160 ciclos guardados aunque sean de otros días. Cada observación se etiqueta con lo que le pasó a ese tren 30 minutos después.
+- Para validar usamos el último 20% de los datos. El modelo entrenado solo se usa si su AUC no es peor que el de los pesos iniciales, con un margen de 0,01. En la interfaz y en `/api/predictions` se puede ver cuál se está usando.
+- Cada predicción lleva lo que ha influido cada variable (peso × valor) para poder explicarla.
 
-**Previsión por zona (1 h):** trenes retrasados ahora + tendencia lineal de los últimos 70 min + efecto de
-las incidencias abiertas en la zona.
+Para la previsión de cada zona a 1 hora sumamos los trenes retrasados ahora, la tendencia de los últimos 70 minutos y el efecto de las incidencias recientes. Las incidencias que ya llevan más tiempo de lo normal no se suman porque su efecto ya está en los retrasos actuales. El resultado nunca puede ser mayor que el número de trenes de la zona.
 
-## 5. Predicción de averías del material rodante
+## 5. Predicción de averías
 
-Para cada unidad se estima la tasa de eventos (saltos de retraso bruscos e incidencias de avería que la
-afectan) por hora de servicio con un modelo **Gamma-Poisson** que contrae hacia la tasa de su serie:
+De cada unidad calculamos cuántos eventos tiene por hora de servicio, contando los saltos bruscos de retraso y las incidencias de avería que la afectan. Usamos un modelo Gamma-Poisson que acerca ese valor al de su serie:
 
 ```
 λ_unidad = (eventos_unidad + α · λ_serie) / (horas_servicio + α)       α = 6 h
 P(evento en las próximas 4 h de servicio) = 1 − exp(−4 · λ_unidad)
 ```
 
-Con poco historial la unidad hereda el comportamiento de su serie y, a medida que acumula horas, pesa su
-propio registro. Niveles: ALTO ≥ 50 %, MEDIO ≥ 20 %. También se informa la tasa relativa a la serie, los
-eventos de las últimas 24 h y el último tren y zona donde se vio.
+Si una unidad tiene poco historial el resultado se parece al de su serie y según va acumulando horas cuentan más sus propios datos.
 
-## 6. Rankings
+Las horas de servicio son el tiempo que pasa entre dos observaciones seguidas de la unidad. Cada hueco cuenta como máximo 15 minutos para no sumar las horas en las que no aparece. Se guardan por día para que los eventos y las horas sean de los mismos 14 días.
 
-- **Unidades y series:** eventos en 14 días, tasa por 100 h de servicio, salto medio.
-- **Zonas:** índice compuesto 0–100 relativo a la peor zona del momento, con pesos sobre la suma de minutos
-  de retraso (35), la severidad de incidencias (25), los eventos de material en 24 h (20) y el % de trenes
-  retrasados (20).
-- **Productos:** puntualidad (< 5 min), retraso medio y máximo.
+El riesgo es ALTO a partir del 50% y MEDIO a partir del 20%. También mostramos la comparación con su serie, los eventos de las últimas 24 horas y el último tren y la última zona donde se vio.
+
+## 6. Rankings (`rankings.py`)
+
+- En las unidades y las series tenemos los eventos de 14 días, los eventos por cada 100 horas de servicio y el salto medio.
+- En las zonas hay un índice de 0 a 100 comparando con la peor zona del momento. Cuentan los minutos de retraso (35), la gravedad de las incidencias (25), los eventos de material en 24 horas (20) y el porcentaje de trenes retrasados (20).
+- En los productos tenemos la puntualidad (menos de 5 minutos de retraso), el retraso medio y el máximo.
 
 ## 7. Agentes
 
-### Agente de consulta (`agents/llm_agent.py`)
+### Agente con Claude (`agente_claude.py`)
 
-Bucle manual sobre la Messages API: el modelo pide herramientas, se ejecutan localmente tras pasar los
-guardrails y todos los resultados se devuelven en un único mensaje. El bucle termina con texto final,
-`refusal`, `max_tokens` o al agotar `AGENT_MAX_ITERATIONS`, y maneja `pause_turn`. El prompt de sistema va con
-`cache_control` para abaratar las consultas repetidas. Se registran latencia, tokens (incluida la caché) y
-coste estimado.
+El modelo pide las herramientas que necesita, las ejecutamos en nuestro programa después de pasar los guardrails y le devolvemos todos los resultados en un solo mensaje. Esto se repite hasta que escribe la respuesta, se niega a contestar (`refusal`), llega a `max_tokens` o se alcanza `AGENT_MAX_ITERATIONS`. También se controla `pause_turn`. El prompt de sistema lleva `cache_control` para que las consultas repetidas sean más baratas. De cada consulta se guarda lo que ha tardado, los tokens (también los de la caché) y el coste aproximado.
 
-Herramientas, todas de solo lectura: `estado_red`, `listar_trenes_retrasados`, `detalle_tren`,
-`listar_incidencias`, `analizar_incidencia`, `alertas_activas`, `predecir_retrasos`, `predecir_averias`,
-`seguimiento_unidad`, `ranking_material`, `ranking_zonas` y `buscar_procedimientos`.
+Las herramientas solo pueden leer datos y son `estado_red`, `listar_trenes_retrasados`, `detalle_tren`, `listar_incidencias`, `analizar_incidencia`, `alertas_activas`, `predecir_retrasos`, `predecir_averias`, `seguimiento_unidad`, `ranking_material`, `ranking_zonas` y `buscar_procedimientos`.
 
-### Agente determinista (`agents/offline_agent.py`)
+### Agente sin LLM (`agente_reglas.py`)
 
-Enrutador de intenciones por reglas que llama a las mismas herramientas y redacta con plantillas. Se usa
-sin credenciales, en tests y como degradación controlada si la API falla.
+Según las palabras de la pregunta elige una de las mismas herramientas y escribe la respuesta con una plantilla. Lo usamos cuando no hay clave, en las pruebas y cuando falla la API.
 
-### Centinela (`agents/sentinel.py`)
+### Centinela (`centinela.py`)
 
-Se ejecuta en cada ciclo: prioriza alertas y las enriquece con causa, impacto y procedimiento citado.
-Opcionalmente (`SENTINEL_USE_LLM=true`) redacta un resumen con el LLM.
+Se ejecuta en cada ciclo, ordena las alertas y les añade la causa, el impacto y el procedimiento con su cita. Si ponemos `SENTINEL_USE_LLM=true` Claude escribe también un resumen.
 
-## 8. RAG (`rag/retriever.py`)
+## 8. RAG (`rag.py`)
 
-- Fragmentación por secciones `##` de cada documento de `knowledge_base/`; el id del fragmento es
-  `fichero.md#slug-de-la-seccion`.
-- Tokenización en español: minúsculas, sin acentos, sin *stopwords*, *stemming* ligero de sufijos y
-  expansión con sinónimos del dominio (atropello → arrollamiento, fallo → avería, nieve → meteorología…).
-- Ranking BM25 (k1 = 1,5, b = 0,75) con umbral mínimo de puntuación: una pregunta sin relación devuelve
-  vacío en lugar de un fragmento cualquiera.
-- El guardrail de salida comprueba cada `[fuente: id]` contra los ids recuperados en esa consulta.
+- Cada documento de `knowledge_base/` se divide en sus apartados (`##`) y el id de cada uno es `fichero.md#nombre-del-apartado`.
+- El texto se pasa a minúsculas, se quitan las tildes, las palabras vacías y las terminaciones, y se añaden sinónimos (atropello es arrollamiento, fallo es avería, nieve es meteorología…).
+- Los apartados se ordenan con BM25 (k1 = 1,5 y b = 0,75). Hay una puntuación mínima para que una pregunta que no tiene nada que ver no devuelva nada.
+- La puntuación se multiplica por 1 + 0,25 por cada palabra de la pregunta que está en el título del documento o del apartado. Lo añadí porque al preguntar "¿qué derechos tengo si mi AVE llega 90 min tarde?" salía el protocolo de retrasos, que repite mucho la palabra "retraso", en vez del documento de los derechos de los viajeros.
+- En la respuesta se comprueba que cada `[fuente: id]` es de un apartado que se ha consultado para esa pregunta.
 
 ## 9. Pruebas
 
-`tests/` cubre la limpieza (fusión de fuentes, datos corruptos, clasificación), la analítica (atípicos,
-saltos, clústeres, decaimiento del impacto, monotonía y aprendizaje del modelo, AUC), el pipeline completo
-sobre el simulador, el RAG, los guardrails (inyección, órdenes, fuera de dominio, datos personales, citas,
-herramientas no permitidas), el enrutado del agente y la API de extremo a extremo con `TestClient`. No
-necesitan red ni LLM.
+En `tests/` hay pruebas de la limpieza de los datos, las anomalías, el impacto, las predicciones, el ciclo completo con el simulador, el RAG, los guardrails, el agente, la API, las posiciones del mapa y los archivos de Docker. No necesitan internet ni LLM.

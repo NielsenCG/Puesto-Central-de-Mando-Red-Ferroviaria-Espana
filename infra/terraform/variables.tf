@@ -52,10 +52,10 @@ variable "app_port" {
 
 variable "prometheus_port" {
   type    = number
-  default = 9090
+  default = 9390
 }
 
 variable "grafana_port" {
   type    = number
-  default = 3000
+  default = 3300
 }

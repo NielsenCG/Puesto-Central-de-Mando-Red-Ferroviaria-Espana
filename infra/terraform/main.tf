@@ -1,7 +1,6 @@
-# Despliegue declarativo de la pila (app + Prometheus + Grafana) sobre un host Docker.
-# Equivale a docker-compose.yml, pero gestionado como infraestructura como código:
-#   terraform init && terraform apply
-# El host Docker puede ser local o remoto (docker_host = "ssh://usuario@servidor").
+# Despliega la aplicación, Prometheus y Grafana en Docker, es lo mismo que docker-compose.yml pero con Terraform.
+# Se ejecuta con: terraform init && terraform apply
+# Docker puede estar en este equipo o en un servidor (docker_host = "ssh://usuario@servidor")
 
 terraform {
   required_version = ">= 1.6"
@@ -30,9 +29,9 @@ resource "docker_volume" "app_data" { name = "${var.project}-app-data" }
 resource "docker_volume" "prom_data" { name = "${var.project}-prom-data" }
 resource "docker_volume" "grafana_data" { name = "${var.project}-grafana-data" }
 
-# --------------------------------------------------------------------------- aplicación
-# Si var.app_image está vacío se construye la imagen desde el Dockerfile del repositorio;
-# en otro caso se usa la publicada por el workflow de CD (ghcr.io/<usuario>/<repo>:<tag>).
+# Aplicación
+# Si var.app_image está vacío se crea la imagen con el Dockerfile
+# y si no se usa la que publica el workflow de CD (ghcr.io/<usuario>/<repo>:<tag>)
 resource "docker_image" "app" {
   name = var.app_image != "" ? var.app_image : "${var.project}:local"
 
@@ -72,7 +71,7 @@ resource "docker_container" "app" {
   }
 }
 
-# --------------------------------------------------------------------------- Prometheus
+# Prometheus
 resource "docker_image" "prometheus" {
   name         = "prom/prometheus:v3.5.0"
   keep_locally = true
@@ -109,7 +108,7 @@ resource "docker_container" "prometheus" {
   depends_on = [docker_container.app]
 }
 
-# --------------------------------------------------------------------------- Grafana
+# Grafana
 resource "docker_image" "grafana" {
   name         = "grafana/grafana:12.1.0"
   keep_locally = true

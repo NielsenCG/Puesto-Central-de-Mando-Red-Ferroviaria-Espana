@@ -1,6 +1,6 @@
 name: CD
 
-# Publica la imagen en GitHub Container Registry al etiquetar una versión (v1.2.3) o manualmente.
+# Publica la imagen en GitHub Container Registry cuando se crea una etiqueta como v1.2.3, también se puede lanzar a mano
 on:
   push:
     tags: ["v*.*.*"]

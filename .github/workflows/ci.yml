@@ -60,4 +60,6 @@ jobs:
           docker logs cc
           exit 1
       - name: Validar docker compose
-        run: docker compose config -q
+        run: |
+          docker compose config -q
+          docker compose -f docker-compose.monitoring.yml config -q

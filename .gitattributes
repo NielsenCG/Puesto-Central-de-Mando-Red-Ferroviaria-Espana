@@ -1,3 +1,6 @@
 * text=auto eol=lf
+# Los .bat necesitan CRLF, con LF fallan los goto
+*.bat text eol=crlf
+*.cmd text eol=crlf
 *.png binary
 *.jpg binary

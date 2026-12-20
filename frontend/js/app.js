@@ -1,405 +1,530 @@
-/* Centro de Control Ferroviario IA — lógica de la interfaz */
-"use strict";
+// Funcionamiento de la pantalla. Usamos una sola conexión a /api/stream que recibe dos eventos:
+// positions llega cada 10 segundos con las posiciones de los trenes y los mueve en el mapa
+// cycle llega cada 60 segundos cuando hay datos nuevos y recarga la pestaña que está abierta
 
-const API = (p) => fetch(p).then((r) => (r.ok ? r.json() : Promise.reject(r)));
-const $ = (id) => document.getElementById(id);
-const REFRESH_MS = 15000;
-const state = { tab: "general", selectedUnit: null, selectedIncident: null, map: null, layers: {}, summary: null, session: Math.random().toString(36).slice(2) };
-const CAUSES = {
-  averia_infra: "AVERÍA INFRAESTR.", averia_tren: "AVERÍA MATERIAL", atropello: "ARROLLAMIENTO", robo_cable: "ROBO DE CABLE",
-  meteo: "METEOROLOGÍA", obras: "OBRAS", operativa: "OPERATIVA", accesibilidad: "ACCESIBILIDAD", informativa: "INFORMATIVA", otros: "OTROS",
+const $ = id => document.getElementById(id);
+
+const CAUSAS = {
+  averia_infra: 'AVERÍA INFRAESTR.', averia_tren: 'AVERÍA MATERIAL', atropello: 'ARROLLAMIENTO', robo_cable: 'ROBO DE CABLE', meteo: 'METEOROLOGÍA',
+  obras: 'OBRAS', operativa: 'OPERATIVA', accesibilidad: 'ACCESIBILIDAD', informativa: 'INFORMATIVA', otros: 'OTROS',
 };
-const hhmm = (iso) => (iso ? new Date(iso).toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" }) : "--:--");
+const NO_AFECTAN = ['accesibilidad', 'informativa'];
+const FACTORES = {
+  delay: 'retraso actual', trend: 'tendencia', alta_vel: 'alta vel.', media_dist: 'media dist.', cercanias: 'cercanías', inc_cerca: 'incidencia cerca',
+  inc_sev: 'gravedad inc.', meteo: 'meteo', zona_retraso: 'zona congestionada', unidad_eventos: 'historial unidad', hora_punta: 'hora punta',
+};
+const CONSULTAS = [
+  '¿Cómo está la red ahora mismo?',
+  'Analiza la incidencia más grave: ¿por qué ha ocurrido y a qué trenes afectará?',
+  '¿Qué trenes tienen más riesgo de superar 15 minutos de retraso?',
+  '¿Qué unidades de material rodante tienen más riesgo de avería?',
+  '¿Qué zonas tienen mayor incidencia y por qué?',
+  'Trenes con más de 15 min de retraso en Madrid',
+  '¿Qué protocolo aplica ante un arrollamiento?',
+  '¿Qué derechos tienen los viajeros con 90 minutos de retraso?',
+  '¿Los retrasos actuales son puntuales o se están propagando?',
+];
+const SESION = Math.random().toString(36).slice(2);
 
-/* ---------------------------------------------------------------- pestañas y reloj */
-document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => {
-  document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === b));
-  document.querySelectorAll(".tab-page").forEach((p) => p.classList.toggle("active", p.id === `tab-${b.dataset.tab}`));
-  state.tab = b.dataset.tab;
-  refreshTab();
-  if (state.tab === "general" && state.map) setTimeout(() => state.map.invalidateSize(), 50);
-}));
+let pestana = 'general';
+let unidadElegida = null;
+let incidenciaElegida = null;
+let rotulo = '';
 
-function tick() {
-  drawClock($("clock"));
+async function api(ruta) {
+  // Ponemos un límite de tiempo, si una petición no termina la pantalla dejaría de actualizarse
+  const r = await fetch(ruta, { signal: AbortSignal.timeout(30000) });
+  if (!r.ok) throw new Error(`${ruta}: ${r.status}`);
+  return r.json();
+}
+
+// Cabecera
+function ponerHora() {
   const d = new Date();
-  $("clock-time").textContent = d.toLocaleTimeString("es-ES");
-  $("clock-date").textContent = d.toLocaleDateString("es-ES", { weekday: "long", day: "2-digit", month: "long" }).toUpperCase();
+  dibujarReloj($('clock'));
+  $('clock-time').textContent = d.toLocaleTimeString('es-ES');
+  $('clock-date').textContent = d.toLocaleDateString('es-ES', { weekday: 'long', day: '2-digit', month: 'long' }).toUpperCase();
 }
-setInterval(tick, 1000); tick();
 
-function setLamp(id, cls) { const el = $(id); el.classList.remove("on", "warn", "err"); if (cls) el.classList.add(cls); }
+function piloto(id, color) {
+  $(id).className = `lamp ${color}`;
+}
 
-/* ---------------------------------------------------------------- mapa */
-function initMap() {
-  if (!window.L) { $("map").innerHTML = '<p class="muted">Mapa no disponible sin conexión a internet.</p>'; return; }
-  const map = L.map("map", { zoomControl: true, attributionControl: true, scrollWheelZoom: "center", minZoom: 5, maxBounds: [[33, -14], [46, 7]], maxBoundsViscosity: 0.8 }).setView([40.2, -3.7], 6);
-  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+function pintarCabecera(s, motor) {
+  const demo = s.mode === 'demo', claude = motor === 'claude';
+  const fuentes = Object.values(s.sources || {}), bien = fuentes.filter(f => f.ok).length;
+  $('mode-tag').textContent = demo ? 'SIMULACIÓN' : 'TIEMPO REAL';
+  $('attribution').textContent = s.attribution || '';
+  $('engine-tag').textContent = claude ? 'Claude' : 'reglas, sin clave de API';
+  piloto('mode-tag', demo ? 'demo' : 'live');
+  piloto('lamp-data', bien === fuentes.length ? 'on' : bien ? 'warn' : 'err');
+  piloto('lamp-alert', s.incidents_severe > 0 || s.alerts_open > 10 ? 'err' : s.alerts_open > 0 ? 'warn' : 'on');
+  piloto('lamp-ai', claude ? 'on' : 'warn');
+}
+
+// Mapa
+let mapa, capaTrenes, capaIncidencias, incidenciasPintadas;
+// Guarda de cada tren { punto, desde, hasta, retraso, grupo }
+const trenes = {};
+// Cuándo ha empezado el último movimiento y cuánto dura
+let salida = 0, duracion = 0;
+
+const colorRetraso = min => min >= 15 ? '#e5483b' : min >= 5 ? '#f0ad24' : '#79cf6b';
+
+function iniciarMapa() {
+  if (!window.L) { $('map').innerHTML = '<p class="muted">Mapa no disponible sin conexión a internet.</p>'; return; }
+  mapa = L.map('map', { preferCanvas: true, scrollWheelZoom: 'center', minZoom: 5, maxBounds: [[33, -14], [46, 7]], maxBoundsViscosity: 0.8 })
+    .setView([40.2, -3.7], 6);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 12, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-  }).addTo(map);
-  state.map = map;
-  state.layers.trains = L.layerGroup().addTo(map);
-  state.layers.incidents = L.layerGroup().addTo(map);
-  ["f-cerc", "f-ld", "f-onlydelay"].forEach((id) => $(id).addEventListener("change", loadTrains));
+  }).addTo(mapa);
+  capaTrenes = L.layerGroup().addTo(mapa);
+  capaIncidencias = L.layerGroup().addTo(mapa);
+  for (const id of ['f-cerc', 'f-ld', 'f-onlydelay']) $(id).onchange = filtrarTrenes;
+  new ResizeObserver(() => mapa.invalidateSize()).observe($('map'));
+  setInterval(moverTrenes, 50);
 }
 
-async function loadTrains() {
-  if (!state.map) return;
-  const data = await API("/api/trains");
-  const showC = $("f-cerc").checked, showLD = $("f-ld").checked, onlyD = $("f-onlydelay").checked;
-  state.layers.trains.clearLayers();
-  for (const t of data.trains) {
-    if (t.group === "cercanias" ? !showC : !showLD) continue;
-    if (onlyD && t.delay_min < 5) continue;
-    const col = t.delay_min >= 15 ? "#ff3b30" : t.delay_min >= 5 ? "#ffb81c" : "#3ddc84";
-    const m = L.circleMarker([t.lat, t.lon], {
-      radius: t.group === "cercanias" ? 3.5 : 5.5, color: "#000", weight: 1, fillColor: col, fillOpacity: 0.95,
-    });
-    m.bindPopup(`<b>${esc(t.product)} ${esc(t.train_id)}</b><br>${esc(t.origin || "?")} → ${esc(t.destination || "?")}<br>
-      Retraso: <b class="${delayClass(t.delay_min)}">${esc(t.delay_min)} min</b>${t.delay_type ? ` (${esc(t.delay_type)})` : ""}<br>
-      Próxima: ${esc(t.next_station || "-")} ${esc(t.next_arrival || "")}<br>Zona: ${esc(t.zone)}<br>
-      Unidades: ${esc((t.units || []).join(", ") || "n/d")}`);
-    m.addTo(state.layers.trains);
+function filtrarTrenes() {
+  for (const t of Object.values(trenes)) {
+    const seVe = $(t.grupo === 'cercanias' ? 'f-cerc' : 'f-ld').checked && (t.retraso >= 5 || !$('f-onlydelay').checked);
+    if (seVe) capaTrenes.addLayer(t.punto);
+    else capaTrenes.removeLayer(t.punto);
   }
 }
 
-async function loadIncidentsLayer(incidents) {
-  if (!state.map) return;
-  state.layers.incidents.clearLayers();
-  for (const i of incidents) {
-    if (i.lat == null || !["averia_infra", "averia_tren", "atropello", "robo_cable", "meteo", "obras", "operativa", "otros"].includes(i.cause)) continue;
-    const icon = L.divIcon({ className: `inc-icon sev${i.severity}`, iconSize: [0, 0] });
-    L.marker([i.lat, i.lon], { icon }).bindPopup(`<b>${esc(i.title)}</b><br>${esc(CAUSES[i.cause] || i.cause)} · sev ${esc(i.severity)}<br>${esc(i.text.slice(0, 220))}`)
-      .addTo(state.layers.incidents);
+function posicion(t) {
+  const k = duracion ? Math.min(1, (performance.now() - salida) / duracion) : 1;
+  return [t.desde[0] + (t.hasta[0] - t.desde[0]) * k, t.desde[1] + (t.hasta[1] - t.desde[1]) * k];
+}
+
+function moverTrenes() {
+  if (!duracion) return;
+  for (const t of Object.values(trenes)) {
+    if (t.desde[0] !== t.hasta[0] || t.desde[1] !== t.hasta[1]) t.punto.setLatLng(posicion(t));
+  }
+  if (performance.now() - salida >= duracion) duracion = 0;
+}
+
+// Mueve cada tren desde donde está hasta la nueva posición, tarda lo mismo que tardan en llegar los datos
+function recibirPosiciones(datos) {
+  if (!mapa) return;
+  const vistos = new Set();
+  for (const [id, lat, lon, retraso, grupo] of datos.trains) {
+    vistos.add(id);
+    const t = trenes[id];
+    if (t) {
+      t.desde = posicion(t);
+      t.hasta = [lat, lon];
+      if (t.retraso !== retraso) t.punto.setStyle({ fillColor: colorRetraso(retraso) });
+      t.retraso = retraso;
+    } else {
+      const punto = L.circleMarker([lat, lon], {
+        radius: grupo === 'cercanias' ? 3.5 : 5.5, color: '#000', weight: 1, fillColor: colorRetraso(retraso), fillOpacity: 0.95,
+      });
+      punto.bindPopup('').on('popupopen', () => fichaTren(id, punto));
+      trenes[id] = { punto, desde: [lat, lon], hasta: [lat, lon], retraso, grupo };
+    }
+  }
+  for (const id of Object.keys(trenes)) {
+    if (vistos.has(id)) continue;
+    capaTrenes.removeLayer(trenes[id].punto);
+    delete trenes[id];
+  }
+  filtrarTrenes();
+  const hueco = salida ? performance.now() - salida : (datos.interval_s || 10) * 1000;
+  duracion = Math.min(Math.max(hueco, 2000), 45000);
+  salida = performance.now();
+}
+
+async function fichaTren(id, punto) {
+  punto.setPopupContent(`<b>${esc(id)}</b><br><span class="muted">cargando…</span>`);
+  try {
+    const t = await api(`/api/trains/${encodeURIComponent(id)}`);
+    const tipo = t.delay_type ? ` (${t.delay_type === 'propagado' ? 'propagado' : 'aislado'})` : '';
+    punto.setPopupContent(`<b>${esc(t.product)} ${esc(t.train_id)}</b><br>${esc(t.origin || '?')} → ${esc(t.destination || '?')}<br>
+      Retraso: <b class="${claseRetraso(t.delay_min)}">${esc(t.delay_min)} min</b>${tipo}<br>
+      Próxima: ${esc(t.next_station || '-')} ${esc(t.next_arrival)}<br>Zona: ${esc(t.zone)}<br>
+      Unidades: ${esc(t.units.join(', ') || 'n/d')}`);
+  } catch (e) {
+    punto.setPopupContent(`<b>${esc(id)}</b><br>Ya no está en circulación.`);
   }
 }
 
-/* ---------------------------------------------------------------- panel general */
-async function loadGeneral() {
-  const s = await API("/api/network/summary");
-  state.summary = s;
-  $("mode-tag").textContent = s.mode === "demo" ? "MODO DEMO · SIMULADO" : "EN VIVO";
-  $("mode-tag").classList.toggle("demo", s.mode === "demo");
-  $("attribution").textContent = s.attribution || "";
-  const okSources = Object.values(s.sources || {}).filter((x) => x.ok).length;
-  setLamp("lamp-data", okSources === Object.keys(s.sources || {}).length ? "on" : okSources ? "warn" : "err");
-  setLamp("lamp-alert", s.incidents_severe > 0 || s.alerts_open > 10 ? "err" : s.alerts_open > 0 ? "warn" : "on");
-  renderKpis($("kpis"), [
-    { label: "TRENES EN CIRCULACIÓN", value: s.trains, sub: `datos ${hhmm(s.ts)}` },
-    { label: "CON RETRASO ≥5'", value: s.delayed_5, sub: `≥15': ${s.delayed_15}`, state: s.delayed_15 > 10 ? "bad" : "" },
-    { label: "PUNTUALIDAD %", value: Math.round(s.on_time_pct), sub: `mediana ${s.median_delay}' · p90 ${s.p90_delay}'`, state: s.on_time_pct >= 85 ? "good" : s.on_time_pct < 70 ? "bad" : "" },
-    { label: "INCIDENCIAS ACTIVAS", value: s.incidents_active, sub: `${s.incidents_severe} graves`, state: s.incidents_severe ? "bad" : "" },
-    { label: "ALERTAS ABIERTAS", value: s.alerts_open, sub: "centinela", state: s.alerts_open > 10 ? "bad" : "" },
-    { label: "PROPAGADOS / PUNTUALES", value: `${s.delays_propagated}/${s.delays_isolated}`, sub: "tipo de retraso" },
+function pintarIncidencias(incidencias) {
+  const resumen = JSON.stringify(incidencias.map(i => [i.id, i.lat, i.lon, i.severity, i.title, i.cause]));
+  // Si no han cambiado no las volvemos a pintar, ya que se cerraría la ficha que esté abierta
+  if (!mapa || resumen === incidenciasPintadas) return;
+  incidenciasPintadas = resumen;
+  capaIncidencias.clearLayers();
+  for (const i of incidencias) {
+    if (i.lat == null || NO_AFECTAN.includes(i.cause)) continue;
+    L.marker([i.lat, i.lon], { icon: L.divIcon({ className: `inc-icon sev${i.severity}`, iconSize: [0, 0] }) })
+      .bindPopup(`<b>${esc(i.title)}</b><br>${esc(CAUSAS[i.cause] || i.cause)} · sev ${esc(i.severity)}<br>${esc(i.text.slice(0, 220))}`)
+      .addTo(capaIncidencias);
+  }
+}
+
+// Pestaña general
+async function verGeneral() {
+  const d = await api('/api/panel/general');
+  const s = d.summary;
+  pintarIndicadores($('kpis'), [
+    ['Trenes', s.trains, `datos de las ${hhmm(s.ts)}`],
+    ['Con retraso', s.delayed_5, `${s.delayed_15} de 15 min o más`, s.delayed_15 > 10 ? 'bad' : ''],
+    ['Puntualidad %', Math.round(s.on_time_pct), `mediana ${s.median_delay}' · p90 ${s.p90_delay}'`, s.on_time_pct >= 85 ? 'good' : s.on_time_pct < 70 ? 'bad' : ''],
+    ['Incidencias', s.incidents_active, `${s.incidents_severe} graves`, s.incidents_severe ? 'bad' : ''],
+    ['Alertas', s.alerts_open, 'abiertas', s.alerts_open > 10 ? 'bad' : ''],
+    ['Propagados', s.delays_propagated, `${s.delays_isolated} retrasos aislados`],
   ]);
 
-  const tr = await API("/api/trains?min_delay=5&limit=14");
-  renderBoard($("board-delays"), [
-    { key: "next_arrival", label: "HORA", cls: "yl", fmt: (v) => esc(v || "--:--") },
-    { key: "product", label: "TREN", fmt: (v, r) => esc(`${(v || "").slice(0, 10).toUpperCase()} ${r.train_id}`) },
-    { key: "destination", label: "DESTINO", fmt: (v) => esc((v || "-").toUpperCase().slice(0, 20)) },
-    { key: "delay_min", label: "RETRASO", num: true, cls: (v) => delayClass(v), fmt: (v) => esc(`+${v}'`) },
-    { key: "delay_type", label: "TIPO", fmt: (v) => (v ? `<span class="pill ${esc(v)}">${esc(v.toUpperCase())}</span>` : "") },
-  ], tr.trains, { rowKey: (r) => r.train_id, empty: "TODOS LOS TRENES EN HORA" });
+  pintarTabla($('board-delays'), [
+    { campo: 'next_arrival', titulo: 'HORA', clase: 'yl', texto: v => v || '--:--' },
+    { campo: 'product', titulo: 'TREN', texto: (v, t) => `${nombreCorto(v)} ${t.train_id}` },
+    { campo: 'destination', titulo: 'DESTINO', ancha: true, texto: mayus },
+    { campo: 'delay_min', titulo: 'RETRASO', num: true, clase: claseRetraso, texto: conSigno },
+    { campo: 'delay_type', titulo: '', html: true, texto: v => v ? `<span class="pill ${esc(v)}">${v === 'propagado' ? 'PROPAG.' : 'AISLADO'}</span>` : '' },
+  ], d.delayed, { clave: 'train_id', vacio: 'TODOS LOS TRENES EN HORA' });
 
-  const al = await API("/api/alerts");
-  $("alert-count").textContent = al.alerts.length;
-  $("alerts-list").innerHTML = al.alerts.slice(0, 30).map((a) => `
-    <div class="item sev${a.severity}"><div class="t">${esc(a.title)}</div>
-      <div class="d">${esc(a.explanation || a.detail)}</div>
-      ${a.recommended_procedure ? `<div class="p">▶ ${esc(a.recommended_procedure)}</div>` : ""}
-      <div class="meta">${esc(a.kind.replace(/_/g, " ").toUpperCase())} · ${esc(a.zone)} · ${hhmm(a.ts)}</div></div>`).join("")
+  $('alert-count').textContent = s.alerts_open;
+  $('alerts-list').innerHTML = d.alerts.map(a => `
+    <div class="tp sev${a.severity}">
+      <div class="tp-h">${cuando(a.ts)}  ${esc(a.zone)}  <b>${esc(a.kind.replace(/_/g, ' '))}</b></div>
+      <div class="tp-t">${esc(a.title)}</div>
+      <div class="tp-d">${esc(a.explanation || a.detail)}</div>
+      ${a.recommended_procedure ? `<div class="tp-d">ver ${esc(a.recommended_procedure.replace(/\s*\[fuente:[^\]]*\]/g, ''))}</div>` : ''}</div>`).join('')
     || '<p class="muted">Sin alertas abiertas.</p>';
-  $("ticker").textContent = al.alerts.length
-    ? al.alerts.slice(0, 12).map((a) => `▲ ${a.title.toUpperCase()}`).join("     ·     ")
-    : "CIRCULACIÓN SIN ALERTAS RELEVANTES EN ESTE MOMENTO";
+  rotulo = d.alerts.slice(0, 12).map(a => a.title).join('   ***   ') || 'Circulación sin alertas';
+  $('ticker').textContent = rotulo;
 
-  const rk = await API("/api/rankings");
-  renderBars($("zones-bars"), rk.zones.slice(0, 9), {
-    label: (r) => `${r.zone}`, value: (r) => r.incidence_index, max: 100,
-    color: (r) => (r.incidence_index >= 66 ? "var(--red)" : r.incidence_index >= 33 ? "var(--orange)" : "var(--amber)"),
-  });
-  renderBoard($("products-board"), [
-    { key: "label", label: "PRODUCTO", cls: "yl", fmt: (v) => esc(v.toUpperCase()) },
-    { key: "trains", label: "TRENES", num: true },
-    { key: "on_time_pct", label: "% PUNTUAL", num: true, cls: (v) => (v >= 85 ? "delay-0" : v >= 70 ? "delay-1" : "delay-2") },
-    { key: "avg_delay", label: "MEDIA'", num: true },
-    { key: "max_delay", label: "MÁX'", num: true, cls: (v) => delayClass(v) },
-  ], rk.products, { rowKey: (r) => r.group });
-
-  const h = await API("/api/history?hours=8");
-  drawTrend($("trend-chart"), h.snapshots);
-
-  const incs = await API("/api/incidents?operational_only=true");
-  loadIncidentsLayer(incs.incidents);
-  loadTrains();
+  pintarBarras($('zones-bars'), d.zones.map(z => [z.zone, z.incidence_index, z.incidence_index >= 66 ? 2 : z.incidence_index >= 33 ? 1 : 0]), 100);
+  pintarTabla($('products-board'), [
+    { campo: 'label', titulo: 'PRODUCTO', clase: 'yl', ancha: true, texto: mayus },
+    { campo: 'trains', titulo: 'TRENES', num: true },
+    { campo: 'on_time_pct', titulo: '% PUNT.', num: true, clase: v => v >= 85 ? 'delay-0' : v >= 70 ? 'delay-1' : 'delay-2' },
+    { campo: 'avg_delay', titulo: "MEDIA'", num: true },
+    { campo: 'max_delay', titulo: "MÁX'", num: true, clase: claseRetraso },
+  ], d.products, { clave: 'group' });
+  dibujarEvolucion($('trend-chart'), d.history);
+  pintarIncidencias(d.incidents);
 }
 
-/* ---------------------------------------------------------------- material rodante */
-async function loadMaterial() {
-  const q = $("unit-search").value.trim();
-  const units = await API(`/api/units?limit=60${q ? `&q=${encodeURIComponent(q)}` : ""}`);
-  renderBoard($("board-units"), [
-    { key: "unit", label: "UNIDAD", cls: "yl" },
-    { key: "series", label: "SERIE" },
-    { key: "current_train", label: "TREN", fmt: (v, r) => esc(v ? `${(r.product || "").slice(0, 8).toUpperCase()} ${v}` : "FUERA DE SERVICIO") },
-    { key: "last_zone", label: "ZONA", fmt: (v) => esc((v || "-").toUpperCase()) },
-    { key: "current_delay", label: "RETRASO", num: true, cls: (v) => delayClass(v), fmt: (v) => (v == null ? "-" : esc(`+${v}'`)) },
-    { key: "n_obs", label: "OBS", num: true },
-  ], units.units, { rowKey: (r) => r.unit, onClick: selectUnit, selected: state.selectedUnit });
+// Pestaña de material rodante
+async function verMaterial() {
+  const buscado = $('unit-search').value.trim();
+  const d = await api(`/api/panel/material${buscado ? `?q=${encodeURIComponent(buscado)}` : ''}`);
+  pintarTabla($('board-units'), [
+    { campo: 'unit', titulo: 'UNIDAD', clase: 'yl' },
+    { campo: 'series', titulo: 'SERIE' },
+    { campo: 'current_train', titulo: 'TREN', texto: (v, u) => v ? `${nombreCorto(u.product)} ${v}` : 'FUERA DE SERVICIO' },
+    { campo: 'last_zone', titulo: 'ZONA', ancha: true, texto: mayus },
+    { campo: 'current_delay', titulo: 'RETRASO', num: true, clase: claseRetraso, texto: v => v == null ? '-' : conSigno(v) },
+    { campo: 'n_obs', titulo: 'OBS', num: true },
+  ], d.units, { clave: 'unit', alPulsar: elegirUnidad, elegida: unidadElegida, vacio: 'SIN UNIDADES QUE COINCIDAN' });
 
-  const rk = await API("/api/rankings");
-  renderBoard($("board-unit-ranking"), [
-    { key: "unit", label: "UNIDAD", cls: "yl" },
-    { key: "series", label: "SERIE" },
-    { key: "events", label: "EVENTOS", num: true, cls: "delay-2" },
-    { key: "reported", label: "AVERÍAS", num: true },
-    { key: "avg_jump", label: "SALTO MEDIO'", num: true },
-    { key: "events_per_100h", label: "EV/100H", num: true },
-    { key: "last_zone", label: "ÚLT. ZONA", fmt: (v) => esc((v || "-").toUpperCase()) },
-  ], rk.units.slice(0, 15), { rowKey: (r) => r.unit, onClick: selectUnit, empty: "SIN EVENTOS REGISTRADOS AÚN" });
+  pintarTabla($('board-unit-ranking'), [
+    { campo: 'unit', titulo: 'UNIDAD', clase: 'yl' },
+    { campo: 'series', titulo: 'SERIE' },
+    { campo: 'events', titulo: 'EVENTOS', num: true, clase: 'delay-2' },
+    { campo: 'reported', titulo: 'AVERÍAS', num: true },
+    { campo: 'avg_jump', titulo: "SALTO MEDIO'", num: true },
+    { campo: 'events_per_100h', titulo: 'EV/100H', num: true },
+    { campo: 'last_zone', titulo: 'ÚLT. ZONA', ancha: true, texto: mayus },
+  ], d.ranking, { clave: 'unit', alPulsar: elegirUnidad, vacio: 'SIN EVENTOS REGISTRADOS AÚN' });
 
-  renderBars($("series-bars"), rk.series.slice(0, 16), {
-    label: (r) => `S-${r.series} (${r.units_seen} ud.)`, value: (r) => r.events_per_100h,
-    color: (r) => (r.events_per_100h > 20 ? "var(--red)" : r.events_per_100h > 8 ? "var(--orange)" : "var(--green)"),
-  });
+  pintarBarras($('series-bars'), d.series.map(s =>
+    [`S-${s.series} (${s.units_seen} ud.)`, s.events_per_100h, s.events_per_100h > 20 ? 2 : s.events_per_100h > 8 ? 1 : 0]));
 
-  const pr = await API("/api/predictions");
-  renderBoard($("board-failures"), [
-    { key: "unit", label: "UNIDAD", cls: "yl" },
-    { key: "series", label: "SERIE" },
-    { key: "probability_event_4h", label: "PROB.", num: true, fmt: (v) => esc(`${Math.round(v * 100)}%`) },
-    { key: "risk_level", label: "RIESGO", fmt: (v) => `<span class="pill ${esc(v)}">${esc(v)}</span>` },
-    { key: "relative_to_series", label: "×SERIE", num: true, fmt: (v) => esc(v == null ? "-" : `×${v}`) },
-    { key: "events_24h", label: "EV 24H", num: true },
-    { key: "last_train", label: "ÚLT. TREN" },
-  ], pr.failures.slice(0, 15), { rowKey: (r) => r.unit, onClick: selectUnit });
-  const first = state.selectedUnit || (pr.failures[0] && pr.failures[0].unit) || (units.units[0] && units.units[0].unit);
-  if (first) selectUnit(first, true);
+  pintarTabla($('board-failures'), [
+    { campo: 'unit', titulo: 'UNIDAD', clase: 'yl' },
+    { campo: 'series', titulo: 'SERIE' },
+    { campo: 'probability_event_4h', titulo: 'PROB.', num: true, texto: pct },
+    { campo: 'risk_level', titulo: 'RIESGO', html: true, texto: v => `<span class="pill ${esc(v)}">${esc(v)}</span>` },
+    { campo: 'relative_to_series', titulo: '×SERIE', num: true, texto: v => v == null ? '-' : `×${v}` },
+    { campo: 'events_24h', titulo: 'EV 24H', num: true },
+    { campo: 'last_train', titulo: 'ÚLT. TREN', ancha: true },
+  ], d.failures, { clave: 'unit', alPulsar: elegirUnidad });
+
+  const unidad = unidadElegida || d.failures[0]?.unit || d.units[0]?.unit;
+  if (unidad) elegirUnidad(unidad, true);
 }
 
-async function selectUnit(unit, silent) {
-  state.selectedUnit = unit;
-  let d;
-  try { d = await API(`/api/units/${encodeURIComponent(unit)}`); } catch { if (!silent) $("unit-detail").innerHTML = '<p class="muted">Unidad no encontrada.</p>'; return; }
-  const cur = d.current_train;
-  const r = d.risk || {};
-  $("unit-detail").innerHTML = `
+async function elegirUnidad(unidad, callado) {
+  unidadElegida = unidad;
+  let d = null;
+  try { d = await api(`/api/units/${encodeURIComponent(unidad)}`); } catch (e) { console.error(e); }
+  // Si se ha elegido otra unidad mientras llegaba la respuesta no hacemos nada
+  if (unidadElegida !== unidad) return;
+  if (!d) {
+    if (!callado) $('unit-detail').innerHTML = '<p class="muted">Unidad no encontrada.</p>';
+    return;
+  }
+
+  const t = d.current_train, r = d.risk || {};
+  const situacion = t
+    ? `<div>En servicio como <b>${esc(t.product)} ${esc(t.train_id)}</b> ${esc(t.origin)} → ${esc(t.destination)}</div>
+      <div>Zona ${esc(t.zone)} · retraso <span class="${claseRetraso(t.delay_min)}">${esc(t.delay_min)} min</span> · próxima ${esc(t.next_station || '-')}</div>`
+    : `<div>Fuera de servicio. Último tren ${esc(d.last_train)} (${esc(d.last_zone)}) (${cuando(d.last_seen)})</div>`;
+  const eventos = d.events.slice(0, 12).map(e =>
+    `<li>${cuando(e.ts)} · ${esc(e.kind.replace(/_/g, ' '))} · tren ${esc(e.train_id)} · ${esc(e.detail)} · ${esc(e.zone)}</li>`).join('');
+  $('unit-detail').innerHTML = `
     <div class="big">UNIDAD ${esc(d.unit)} · SERIE ${esc(d.series)}</div>
     <h3>SITUACIÓN</h3>
-    ${cur ? `<div>En servicio como <b>${esc(cur.product)} ${esc(cur.train_id)}</b> ${esc(cur.origin || "")} → ${esc(cur.destination || "")}</div>
-      <div>Zona ${esc(cur.zone)} · retraso <span class="${delayClass(cur.delay_min)}">${esc(cur.delay_min)} min</span> · próxima ${esc(cur.next_station || "-")}</div>`
-      : `<div>Fuera de servicio. Último tren ${esc(d.last_train)} (${esc(d.last_zone)}) a las ${hhmm(d.last_seen)}</div>`}
-    <div>Observaciones: ${esc(d.n_obs)} · retraso medio ${esc((d.sum_delay / Math.max(1, d.n_obs)).toFixed(1))} min</div>
+    ${situacion}
+    <div>Observaciones: ${esc(d.n_obs)} · ${((d.service_s || 0) / 3600).toFixed(1)} h de servicio vistas · retraso medio ${(d.sum_delay / Math.max(1, d.n_obs)).toFixed(1)} min</div>
     <h3>RIESGO DE AVERÍA (4 H DE SERVICIO)</h3>
-    <div><span class="pill ${esc(r.risk_level || "BAJO")}">${esc(r.risk_level || "n/d")}</span>
-      ${esc(Math.round((r.probability_event_4h || 0) * 100))}% · ${esc(r.rate_per_100h ?? "-")} ev/100h frente a ${esc(r.series_rate_per_100h ?? "-")} de su serie</div>
-    <h3>EVENTOS REGISTRADOS (${esc(d.events.length)})</h3>
-    <ul>${d.events.slice(0, 12).map((e) => `<li>${hhmm(e.ts)} · ${esc(e.kind.replace("_", " "))} · tren ${esc(e.train_id)} · ${esc(e.detail)} · ${esc(e.zone)}</li>`).join("") || "<li>Ninguno</li>"}</ul>`;
-  loadMaterialSelection();
+    <div><span class="pill ${esc(r.risk_level || 'BAJO')}">${esc(r.risk_level || 'n/d')}</span>
+      ${pct(r.probability_event_4h || 0)} · ${esc(r.rate_per_100h ?? '-')} ev/100h frente a ${esc(r.series_rate_per_100h ?? '-')} de su serie</div>
+    <h3>EVENTOS REGISTRADOS (${d.events.length})</h3>
+    <ul>${eventos || '<li>Ninguno</li>'}</ul>`;
+  document.querySelectorAll('#board-units tr').forEach(tr => tr.classList.toggle('selected', tr.dataset.key === unidad));
 }
-function loadMaterialSelection() {
-  document.querySelectorAll("#board-units tr").forEach((tr) => tr.classList.toggle("selected", tr.dataset.key === state.selectedUnit));
-}
-let searchTimer;
-$("unit-search").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadMaterial, 350); });
 
-/* ---------------------------------------------------------------- incidencias y predicción */
-const FACTOR_LABELS = {
-  delay: "retraso actual", trend: "tendencia", alta_vel: "alta vel.", media_dist: "media dist.", cercanias: "cercanías",
-  inc_cerca: "incidencia cerca", inc_sev: "gravedad inc.", meteo: "meteo", zona_retraso: "zona congestionada",
-  unidad_eventos: "historial unidad", hora_punta: "hora punta",
-};
-async function loadIncidents() {
-  const all = $("inc-all").checked;
-  const data = await API(`/api/incidents?operational_only=${!all}`);
-  $("incidents-list").innerHTML = data.incidents.map((i) => `
-    <div class="item clickable sev${i.severity} ${state.selectedIncident === i.id ? "selected" : ""}" data-id="${esc(i.id)}">
+// Pestaña de incidencias
+async function verIncidencias() {
+  const d = await api(`/api/panel/incidents?all=${$('inc-all').checked}`);
+  const incidencias = d.incidents, prevision = d.predictions, modelo = prevision.model;
+
+  $('incidents-list').innerHTML = incidencias.map(i => `
+    <div class="item clickable sev${i.severity} ${incidenciaElegida === i.id ? 'selected' : ''}" data-id="${esc(i.id)}">
       <div class="t">${esc(i.title)}</div>
-      <div class="d">${esc(i.text.slice(0, 200))}${i.text.length > 200 ? "…" : ""}</div>
-      <div class="meta">${esc(CAUSES[i.cause] || i.cause)} · SEV ${esc(i.severity)} · ${esc(i.zone)} · ${esc(i.source)}</div></div>`).join("")
+      <div class="d">${esc(i.text.slice(0, 200))}${i.text.length > 200 ? '…' : ''}</div>
+      <div class="meta">${esc(CAUSAS[i.cause] || i.cause)} · SEV ${esc(i.severity)} · ${esc(i.zone)} · ${esc(i.source)}</div></div>`).join('')
     || '<p class="muted">No hay incidencias activas.</p>';
-  $("incidents-list").querySelectorAll(".item").forEach((n) => n.addEventListener("click", () => analyzeIncident(n.dataset.id)));
-  if (!state.selectedIncident && data.incidents.length && data.incidents[0].severity >= 2) analyzeIncident(data.incidents[0].id);
+  document.querySelectorAll('#incidents-list .item').forEach(el => el.onclick = () => analizar(el.dataset.id));
 
-  const pr = await API("/api/predictions");
-  const m = pr.model;
-  $("model-status").textContent = `modelo ${m.mode}${m.auc ? ` · AUC ${m.auc}` : ""}${m.n_train ? ` · n=${m.n_train}` : ""}`;
-  renderBoard($("board-pred"), [
-    { key: "train_id", label: "TREN", cls: "yl", fmt: (v, r) => esc(`${(r.product || "").slice(0, 9).toUpperCase()} ${v}`) },
-    { key: "zone", label: "ZONA", fmt: (v) => esc(v.toUpperCase()) },
-    { key: "current_delay", label: "AHORA", num: true, cls: (v) => delayClass(v), fmt: (v) => esc(`+${v}'`) },
-    { key: "probability_severe_30min", label: "P(≥15')", num: true, cls: (v) => (v >= 0.6 ? "delay-2" : v >= 0.3 ? "delay-1" : "delay-0"), fmt: (v) => esc(`${Math.round(v * 100)}%`) },
-    { key: "drivers", label: "FACTORES", fmt: (v) => esc((v || []).slice(0, 2).map((d) => FACTOR_LABELS[d[0]] || d[0]).join(" + ").toUpperCase()) },
-  ], pr.delays.slice(0, 14), { rowKey: (r) => r.train_id });
-  renderBoard($("board-zone-forecast"), [
-    { key: "zone", label: "ZONA", cls: "yl", fmt: (v) => esc(v.toUpperCase()) },
-    { key: "trains", label: "TRENES", num: true },
-    { key: "delayed_now", label: "RETRAS. AHORA", num: true },
-    { key: "forecast_delayed_1h", label: "PREVISIÓN 1H", num: true, cls: "yl" },
-    { key: "direction", label: "TENDENCIA", cls: (v) => (v.includes("empeora") ? "delay-2" : v.includes("mejora") ? "delay-0" : "") },
-  ], pr.zones.slice(0, 12), { rowKey: (r) => r.zone });
+  if (incidencias.some(i => i.id === incidenciaElegida)) analizar(incidenciaElegida, true);
+  else if (incidencias.length && incidencias[0].severity >= 2) analizar(incidencias[0].id);
+  else { incidenciaElegida = null; $('incident-analysis').innerHTML = '<p class="muted">Selecciona una incidencia.</p>'; }
 
-  const causes = {};
-  data.incidents.forEach((i) => { causes[i.cause] = (causes[i.cause] || 0) + 1; });
-  renderBoard($("causes-board"), [
-    { key: "cause", label: "CAUSA", cls: "yl", fmt: (v) => esc(CAUSES[v] || v) },
-    { key: "n", label: "ACTIVAS", num: true },
-    { key: "delay", label: "RETRASO BASE'", num: true },
-    { key: "duration", label: "DURACIÓN TÍPICA'", num: true },
-    { key: "source", label: "CALIBRACIÓN" },
-    { key: "n_hist", label: "N HIST.", num: true },
-  ], Object.entries(pr.impact_profiles).filter(([c]) => !["accesibilidad", "informativa"].includes(c))
-    .map(([c, p]) => ({ cause: c, n: causes[c] || 0, ...p })).sort((a, b) => b.n - a.n), { rowKey: (r) => r.cause });
+  $('model-status').textContent = `modelo ${modelo.mode}${modelo.auc ? ` · AUC ${modelo.auc}` : ''}${modelo.n_train ? ` · n=${modelo.n_train}` : ''}`;
+  pintarTabla($('board-pred'), [
+    { campo: 'train_id', titulo: 'TREN', clase: 'yl', texto: (v, t) => `${nombreCorto(t.product)} ${v}` },
+    { campo: 'zone', titulo: 'ZONA', texto: mayus },
+    { campo: 'current_delay', titulo: 'AHORA', num: true, clase: claseRetraso, texto: conSigno },
+    { campo: 'probability_severe_30min', titulo: "P(≥15')", num: true, clase: v => v >= 0.6 ? 'delay-2' : v >= 0.3 ? 'delay-1' : 'delay-0', texto: pct },
+    { campo: 'drivers', titulo: 'FACTORES', ancha: true, texto: v => v.slice(0, 2).map(([f]) => FACTORES[f] || f).join(' + ').toUpperCase() },
+  ], prevision.delays.slice(0, 14), { clave: 'train_id' });
+  pintarTabla($('board-zone-forecast'), [
+    { campo: 'zone', titulo: 'ZONA', clase: 'yl', ancha: true, texto: mayus },
+    { campo: 'trains', titulo: 'TRENES', num: true },
+    { campo: 'delayed_now', titulo: 'RETRAS. AHORA', num: true },
+    { campo: 'forecast_delayed_1h', titulo: 'PREVISIÓN 1H', num: true, clase: 'yl' },
+    { campo: 'direction', titulo: 'TENDENCIA', clase: v => v.includes('empeora') ? 'delay-2' : v.includes('mejora') ? 'delay-0' : '' },
+  ], prevision.zones.slice(0, 12), { clave: 'zone' });
+
+  const causas = Object.entries(prevision.impact_profiles).filter(([causa]) => !NO_AFECTAN.includes(causa))
+    .map(([causa, perfil]) => ({ ...perfil, causa, n: incidencias.filter(i => i.cause === causa).length }));
+  pintarTabla($('causes-board'), [
+    { campo: 'causa', titulo: 'CAUSA', clase: 'yl', texto: v => CAUSAS[v] || v },
+    { campo: 'n', titulo: 'ACTIVAS', num: true },
+    { campo: 'delay', titulo: "RETRASO BASE'", num: true },
+    { campo: 'duration', titulo: "DURACIÓN TÍPICA'", num: true },
+    { campo: 'source', titulo: 'CALIBRACIÓN', ancha: true },
+    { campo: 'n_hist', titulo: 'N HIST.', num: true },
+  ], causas.sort((a, b) => b.n - a.n), { clave: 'causa' });
 }
-$("inc-all").addEventListener("change", loadIncidents);
 
-async function analyzeIncident(id) {
-  state.selectedIncident = id;
-  document.querySelectorAll("#incidents-list .item").forEach((n) => n.classList.toggle("selected", n.dataset.id === id));
-  $("incident-analysis").innerHTML = '<p class="muted cursor">Analizando</p>';
-  let a;
-  try { a = await API(`/api/incidents/${encodeURIComponent(id)}/analysis`); } catch { $("incident-analysis").innerHTML = '<p class="muted">Incidencia ya no activa.</p>'; return; }
-  const inc = a.incident, ex = a.explanation, im = a.impact, s = im.summary || {};
-  $("incident-analysis").innerHTML = `
+async function analizar(id, callado) {
+  incidenciaElegida = id;
+  document.querySelectorAll('#incidents-list .item').forEach(el => el.classList.toggle('selected', el.dataset.id === id));
+  if (!callado) $('incident-analysis').innerHTML = '<p class="muted cursor">Analizando</p>';
+  let a = null;
+  try { a = await api(`/api/incidents/${encodeURIComponent(id)}/analysis`); } catch (e) { console.error(e); }
+  if (incidenciaElegida !== id) return;
+  if (!a) { $('incident-analysis').innerHTML = '<p class="muted">La incidencia ya no está activa.</p>'; return; }
+
+  const inc = a.incident, causa = a.explanation;
+  const confianza = { alta: 'BAJO', media: 'MEDIO' }[causa.confidence] || 'ALTO';
+  const procedimientos = a.procedures.map(p => `
+    <div><b>${esc(p.doc_title)} › ${esc(p.section)}</b> <span class="source-tag">[fuente: ${esc(p.id)}]</span>
+      <div class="d">${esc(p.text.slice(0, 420))}…</div></div>`).join('');
+  $('incident-analysis').innerHTML = `
     <div class="big">${esc(inc.title)}</div>
-    <div class="meta">${esc(inc.source)} · zona ${esc(inc.zone)} · severidad ${esc(inc.severity)} · líneas ${esc(inc.lines.join(", ") || "n/d")}</div>
-    <h3>¿POR QUÉ HA OCURRIDO? · CAUSA PROBABLE</h3>
-    <div><b class="yl">${esc(ex.probable_cause_label)}</b> — confianza <span class="pill ${ex.confidence === "alta" ? "BAJO" : ex.confidence === "media" ? "MEDIO" : "ALTO"}">${esc(ex.confidence.toUpperCase())}</span></div>
-    <ul>${ex.evidence.map((e) => `<li>${esc(e)}</li>`).join("") || "<li>Sin evidencias adicionales.</li>"}</ul>
-    <h3>ESTIMACIÓN PARA EL RESTO DE TRENES</h3>
-    ${ex.operational ? `<div><span class="big">${esc(s.trains_at_risk ?? 0)}</span> trenes en riesgo ·
-      <span class="big">~${esc(s.delay_minutes_total ?? 0)}'</span> de retraso acumulado esperado ·
-      resolución prevista en <b>${esc(im.expected_remaining_min ?? "?")} min</b></div>
-      <div class="meta">Modelo: retraso base ${esc(im.model?.base_delay_min)}' · duración ${esc(im.model?.expected_duration_min)}' · radio ${esc(im.model?.radius_km)} km · ${esc(im.model?.calibration)}</div>
-      <div class="board compact"><table><thead><tr><th>TREN</th><th>DIST.</th><th>SE ACERCA</th><th>PROB.</th><th>+RETRASO</th><th>TOTAL EST.</th></tr></thead><tbody>
-      ${(im.affected || []).slice(0, 12).map((t) => `<tr><td class="yl">${esc(t.product.slice(0, 9).toUpperCase())} ${esc(t.train_id)}</td>
-        <td class="num">${esc(t.distance_km)} km</td><td>${t.approaching == null ? "?" : t.approaching ? "SÍ" : "NO"}</td>
-        <td class="num">${esc(Math.round(t.probability * 100))}%</td><td class="num delay-1">+${esc(t.estimated_extra_delay_min)}'</td>
-        <td class="num ${delayClass(t.estimated_total_delay_min)}">${esc(t.estimated_total_delay_min)}'</td></tr>`).join("") || '<tr><td colspan="6">Sin trenes en el radio de afección.</td></tr>'}
-      </tbody></table></div>` : "<div>Esta incidencia no afecta a la circulación (accesibilidad/aviso).</div>"}
-    <h3>PROTOCOLO APLICABLE (RAG)</h3>
-    ${(a.procedures || []).map((p) => `<div><b>${esc(p.doc_title)} › ${esc(p.section)}</b> <span class="source-tag">[fuente: ${esc(p.id)}]</span>
-      <div class="d">${esc(p.text.slice(0, 420))}…</div></div>`).join("") || "<div>Sin documento aplicable.</div>"}
-    <h3>TEXTO ORIGINAL DEL AVISO</h3><div class="d">${esc(inc.text)}</div>`;
+    <div class="meta">${esc(inc.source)} · zona ${esc(inc.zone)} · severidad ${esc(inc.severity)} · líneas ${esc(inc.lines.join(', ') || 'n/d')}</div>
+    <h3>CAUSA PROBABLE</h3>
+    <div><b class="yl">${esc(causa.probable_cause_label)}</b> · confianza <span class="pill ${confianza}">${esc(causa.confidence.toUpperCase())}</span></div>
+    <ul>${causa.evidence.map(e => `<li>${esc(e)}</li>`).join('') || '<li>Sin más datos.</li>'}</ul>
+    <h3>EFECTO SOBRE EL RESTO DE TRENES</h3>
+    ${causa.operational ? htmlImpacto(inc, a.impact) : '<div>No afecta a la circulación (aviso o accesibilidad).</div>'}
+    <h3>PROCEDIMIENTO</h3>
+    ${procedimientos || '<div>Sin documento aplicable.</div>'}
+    <h3>TEXTO DEL AVISO</h3><div class="d">${esc(inc.text)}</div>`;
 }
 
-/* ---------------------------------------------------------------- consulta (chat) */
-const SUGGESTIONS = [
-  "¿Cómo está la red ahora mismo?",
-  "Analiza la incidencia más grave: ¿por qué ha ocurrido y a qué trenes afectará?",
-  "¿Qué trenes tienen más riesgo de superar 15 minutos de retraso?",
-  "¿Qué unidades de material rodante tienen más riesgo de avería?",
-  "¿Qué zonas tienen mayor incidencia y por qué?",
-  "Trenes con más de 15 min de retraso en Madrid",
-  "¿Qué protocolo aplica ante un arrollamiento?",
-  "¿Qué derechos tienen los viajeros con 90 minutos de retraso?",
-  "¿Los retrasos actuales son puntuales o se están propagando?",
-];
-$("suggestions").innerHTML = SUGGESTIONS.map((s) => `<button type="button">${esc(s)}</button>`).join("");
-$("suggestions").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { $("chat-input").value = b.textContent; $("chat-form").requestSubmit(); }));
+function htmlImpacto(inc, impacto) {
+  const s = impacto.summary, m = impacto.model || {};
+  const fin = impacto.expected_remaining_min == null
+    ? `sin previsión de fin (abierta desde ${cuando(inc.start || inc.first_seen)})`
+    : `fin estimado en <b>${esc(impacto.expected_remaining_min)} min</b>`;
+  const filas = impacto.affected.slice(0, 12).map(t => `
+    <tr><td class="yl">${esc(nombreCorto(t.product))} ${esc(t.train_id)}</td>
+      <td class="num">${esc(t.distance_km)} km</td><td>${t.approaching == null ? '?' : t.approaching ? 'SÍ' : 'NO'}</td>
+      <td class="num">${pct(t.probability)}</td><td class="num delay-1">+${esc(t.estimated_extra_delay_min)}'</td>
+      <td class="num ${claseRetraso(t.estimated_total_delay_min)}">${esc(t.estimated_total_delay_min)}'</td></tr>`).join('');
+  return `<div><span class="big">${esc(s.trains_at_risk)}</span> trenes en riesgo ·
+      <span class="big">~${esc(s.delay_minutes_total)}'</span> de retraso acumulado previsto · ${fin}</div>
+    <div class="meta">Retraso base ${esc(m.base_delay_min)}' · duración ${esc(m.expected_duration_min)}' · radio ${esc(m.radius_km)} km · ${esc(m.calibration)}</div>
+    <table><thead><tr><th>TREN</th><th>DIST.</th><th>SE ACERCA</th><th>PROB.</th><th>+RETRASO</th><th>TOTAL EST.</th></tr></thead>
+      <tbody>${filas || '<tr><td colspan="6">Ningún tren dentro del radio.</td></tr>'}</tbody></table>`;
+}
 
-function addMsg(kind, who, html, meta = "") {
-  const div = document.createElement("div");
-  div.className = `msg ${kind}`;
-  div.innerHTML = `<div class="who">${esc(who)}</div><div class="body">${html}</div>${meta ? `<div class="meta">${meta}</div>` : ""}`;
-  $("chat-log").appendChild(div);
-  $("chat-log").scrollTop = $("chat-log").scrollHeight;
+// Pestaña de consulta
+function escribir(tipo, quien, html, detalle) {
+  const div = document.createElement('div');
+  div.className = `msg ${tipo}`;
+  div.innerHTML = `<div class="who">${quien}</div><div class="body">${html}</div>${detalle ? `<div class="meta">${esc(detalle)}</div>` : ''}`;
+  $('chat-log').appendChild(div);
+  $('chat-log').scrollTop = $('chat-log').scrollHeight;
   return div;
 }
-addMsg("bot", "CENTRO DE CONTROL", miniMarkdown("Terminal operativo. Pregunta por el estado de la red, retrasos, incidencias, material rodante, predicciones o protocolos de actuación."));
 
-$("chat-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const q = $("chat-input").value.trim();
-  if (!q) return;
-  $("chat-input").value = "";
-  addMsg("user", "OPERADOR", esc(q));
-  const wait = addMsg("bot", "AGENTE", '<span class="cursor">Consultando la red</span>');
-  const btn = ev.submitter || document.querySelector("#chat-form button");
-  btn.disabled = true;
+async function consultar(evento) {
+  evento.preventDefault();
+  const pregunta = $('chat-input').value.trim();
+  const boton = document.querySelector('#chat-form button');
+  // Solo se puede hacer una consulta a la vez
+  if (!pregunta || boton.disabled) return;
+  $('chat-input').value = '';
+  boton.disabled = true;
+  escribir('user', 'OPERADOR', esc(pregunta));
+  const espera = escribir('bot', 'PUESTO DE MANDO', '<span class="cursor">Consultando</span>');
   try {
-    const r = await fetch("/api/agent/ask", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question: q, session_id: state.session }) });
+    const r = await fetch('/api/agent/ask', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: pregunta, session_id: SESION }),
+    });
     const a = await r.json();
-    if (!r.ok) throw new Error(a.detail || r.status);
-    wait.remove();
-    const tools = (a.tools_used || []).map((t) => `${t.name}${t.ok ? "" : "✗"}`).join(", ");
-    const meta = [
-      `<b>motor</b> ${esc(a.engine)}${a.model ? ` (${esc(a.model)})` : ""}`, `<b>t</b> ${esc(a.latency_s)} s`,
-      tools ? `<b>herramientas</b> ${esc(tools)}` : "", a.sources?.length ? `<b>fuentes</b> ${esc(a.sources.join(", "))}` : "",
-      ...(a.notes || []).map((n) => `<b>guardrail</b> ${esc(n)}`),
-    ].filter(Boolean).join(" · ");
-    addMsg(a.blocked ? "blocked" : "bot", a.blocked ? "GUARDRAIL" : "AGENTE", miniMarkdown(a.answer), meta);
+    if (!r.ok) throw new Error(typeof a.detail === 'string' ? a.detail : `respuesta ${r.status}`);
+    const detalle = [a.model ? `${a.engine} ${a.model}` : a.engine, `${a.latency_s} s`];
+    if (a.tools_used.length) detalle.push(`datos: ${a.tools_used.map(h => h.name + (h.ok ? '' : ' (error)')).join(', ')}`);
+    if (a.sources.length) detalle.push(`fuentes: ${a.sources.join(', ')}`);
+    escribir(a.blocked ? 'blocked' : 'bot', a.blocked ? 'RECHAZADA' : 'PUESTO DE MANDO', markdown(a.answer), [...detalle, ...a.notes].join(' · '));
   } catch (e) {
-    wait.remove();
-    addMsg("blocked", "ERROR", esc(`No se pudo completar la consulta: ${e.message || e}`));
-  } finally { btn.disabled = false; $("chat-input").focus(); }
-});
-
-async function loadDocs() {
-  const d = await API("/api/rag/documents");
-  $("docs-list").innerHTML = d.documents.map((x) => `<div class="item"><div class="t">${esc(x.title)}</div><div class="meta">${esc(x.doc)} · ${x.sections.length} secciones</div></div>`).join("");
+    escribir('blocked', 'ERROR', esc(`No se pudo completar la consulta: ${e.message}`));
+  }
+  espera.remove();
+  boton.disabled = false;
+  $('chat-input').focus();
 }
 
-/* ---------------------------------------------------------------- monitorización */
-const fmtDict = (o) => Object.entries(o || {}).map(([k, v]) => `${k.replace(/_/g, " ")}: ${v}`).join(" · ") || "-";
-async function loadMonitor() {
-  const m = await API("/api/monitoring/summary");
-  setLamp("lamp-ai", m.engine === "claude" ? "on" : "warn");
-  $("engine-tag").textContent = m.engine === "claude" ? `MOTOR: CLAUDE (${m.llm_model})` : "MOTOR: DETERMINISTA (sin clave de API)";
-  if (state.tab !== "monitor") return;
-  const llmCalls = Object.values(m.llm.calls).reduce((a, b) => a + b, 0);
-  renderKpis($("mon-kpis"), [
-    { label: "PETICIONES HTTP", value: m.http.total, sub: `${m.http.last_minute}/min` },
-    { label: "LATENCIA P95 MS", value: Math.round(m.http.p95_ms), sub: `p50 ${Math.round(m.http.p50_ms)} ms` },
-    { label: "TASA ERROR 5XX %", value: (m.http.error_rate * 100).toFixed(1), state: m.http.error_rate > 0.01 ? "bad" : "good" },
-    { label: "LLAMADAS LLM", value: llmCalls, sub: `p95 ${m.llm.p95_s}s` },
-    { label: "TOKENS", value: (m.llm.tokens.input || 0) + (m.llm.tokens.output || 0), sub: `coste ~$${m.llm.cost_usd_est}` },
-    { label: "CICLOS INGESTA", value: m.cycles, sub: `último ${m.last_cycle_s}s · ${m.mode}` },
+async function verConsulta() {
+  // Los documentos no cambian, por lo que solo los pedimos una vez
+  if ($('docs-list').innerHTML) return;
+  const d = await api('/api/rag/documents');
+  $('docs-list').innerHTML = d.documents.map(x =>
+    `<div class="item"><div class="t">${esc(x.title)}</div><div class="meta">${esc(x.doc)} · ${x.sections.length} secciones</div></div>`).join('');
+}
+
+// Pestaña de sistema
+const enLinea = datos => Object.entries(datos).map(([k, v]) => `${k.replace(/_/g, ' ')}: ${v}`).join(' · ') || '-';
+
+async function verSistema() {
+  const m = await api('/api/monitoring/summary');
+  const { http, llm, agent, model, store } = m;
+  pintarIndicadores($('mon-kpis'), [
+    ['PETICIONES HTTP', http.total, `${http.last_minute}/min`],
+    ['LATENCIA P95 MS', Math.round(http.p95_ms), `p50 ${Math.round(http.p50_ms)} ms`],
+    ['TASA ERROR 5XX %', (http.error_rate * 100).toFixed(1), '', http.error_rate > 0.01 ? 'bad' : 'good'],
+    ['LLAMADAS LLM', Object.values(llm.calls).reduce((a, b) => a + b, 0), `p95 ${llm.p95_s}s`],
+    ['TOKENS', (llm.tokens.input || 0) + (llm.tokens.output || 0), `coste ~$${llm.cost_usd_est}`],
+    ['CICLOS INGESTA', m.cycles, `último ${m.last_cycle_s}s · ${m.mode}`],
   ]);
-  renderBoard($("board-ingest"), [
-    { key: "src", label: "FUENTE", cls: "yl" },
-    { key: "last_status", label: "ESTADO", cls: (v) => (v === "ok" ? "delay-0" : "delay-2"), fmt: (v) => esc((v || "-").toUpperCase()) },
-    { key: "runs", label: "EJEC.", num: true },
-    { key: "errors", label: "ERR.", num: true, cls: (v) => (v ? "delay-2" : "") },
-    { key: "last_latency_s", label: "LAT. S", num: true },
-    { key: "last_items", label: "ELEM.", num: true },
-    { key: "age_s", label: "EDAD S", num: true, cls: (v) => (v > 300 ? "delay-2" : v > 120 ? "delay-1" : "delay-0") },
-  ], Object.entries(m.ingest).map(([src, v]) => ({ src, ...v })), { rowKey: (r) => r.src });
-  renderBoard($("board-llm"), [{ key: "k", label: "MÉTRICA", cls: "yl" }, { key: "v", label: "VALOR" }], [
-    { k: "MOTOR", v: m.engine }, { k: "MODELO", v: m.llm_model || "-" },
-    { k: "LLAMADAS", v: fmtDict(m.llm.calls) }, { k: "TOKENS", v: fmtDict(m.llm.tokens) },
-    { k: "COSTE ESTIMADO", v: `$${m.llm.cost_usd_est}` }, { k: "RESPUESTAS", v: fmtDict(m.agent.answers) },
-    { k: "MODELO RETRASOS", v: `${m.model.mode} · AUC ${m.model.auc ?? "-"} · n=${m.model.n_train}` },
-    { k: "ALMACÉN", v: `${m.store.train_obs} obs · ${m.store.unit_events} eventos · ${m.store.incidents} incid.` },
-  ], { rowKey: (r) => r.k });
-  renderBoard($("board-tools"), [{ key: "k", label: "HERRAMIENTA / GUARDRAIL", cls: "yl" }, { key: "v", label: "N", num: true }],
-    [...Object.entries(m.agent.tool_calls).map(([k, v]) => ({ k: `⚙ ${k}`, v })), ...Object.entries(m.agent.guardrails).map(([k, v]) => ({ k: `⛔ ${k}`, v }))],
-    { rowKey: (r) => r.k, empty: "SIN ACTIVIDAD TODAVÍA" });
-  $("errors-list").innerHTML = m.recent_errors.slice().reverse().map((e) => `<div class="item sev3"><div class="t">${esc(e.where)}</div><div class="d">${esc(e.error)}</div><div class="meta">${new Date(e.ts * 1000).toLocaleTimeString("es-ES")}</div></div>`).join("") || '<p class="muted">Sin errores.</p>';
-  $("lnk-grafana").href = m.grafana_url; $("lnk-prom").href = m.prometheus_url;
+  pintarTabla($('board-ingest'), [
+    { campo: 'fuente', titulo: 'FUENTE', clase: 'yl', ancha: true },
+    { campo: 'last_status', titulo: 'ESTADO', clase: v => v === 'ok' ? 'delay-0' : 'delay-2', texto: mayus },
+    { campo: 'runs', titulo: 'EJEC.', num: true },
+    { campo: 'errors', titulo: 'ERR.', num: true, clase: v => v ? 'delay-2' : '' },
+    { campo: 'last_latency_s', titulo: 'LAT. S', num: true },
+    { campo: 'last_items', titulo: 'ELEM.', num: true },
+    { campo: 'age_s', titulo: 'EDAD S', num: true, clase: v => v > 300 ? 'delay-2' : v > 120 ? 'delay-1' : 'delay-0' },
+  ], Object.entries(m.ingest).map(([fuente, datos]) => ({ fuente, ...datos })), { clave: 'fuente' });
+  pintarTabla($('board-llm'), [{ campo: 'nombre', titulo: 'MÉTRICA', clase: 'yl' }, { campo: 'valor', titulo: 'VALOR', ancha: true }], [
+    { nombre: 'MOTOR', valor: m.engine },
+    { nombre: 'MODELO', valor: m.llm_model || '-' },
+    { nombre: 'LLAMADAS', valor: enLinea(llm.calls) },
+    { nombre: 'TOKENS', valor: enLinea(llm.tokens) },
+    { nombre: 'COSTE ESTIMADO', valor: `$${llm.cost_usd_est}` },
+    { nombre: 'RESPUESTAS', valor: enLinea(agent.answers) },
+    { nombre: 'MODELO RETRASOS', valor: `${model.mode} · AUC ${model.auc ?? '-'} · n=${model.n_train}` },
+    { nombre: 'ALMACÉN', valor: `${store.train_obs} obs · ${store.unit_events} eventos · ${store.incidents} incid.` },
+  ], { clave: 'nombre' });
+
+  const usos = [
+    ...Object.entries(agent.tool_calls).map(([nombre, n]) => ({ id: `h-${nombre}`, tipo: 'HERRAMIENTA', nombre, n })),
+    ...Object.entries(agent.guardrails).map(([nombre, n]) => ({ id: `g-${nombre}`, tipo: 'GUARDRAIL', nombre, n })),
+  ];
+  pintarTabla($('board-tools'), [
+    { campo: 'tipo', titulo: 'TIPO' },
+    { campo: 'nombre', titulo: 'NOMBRE', clase: 'yl', ancha: true },
+    { campo: 'n', titulo: 'N', num: true },
+  ], usos, { clave: 'id', vacio: 'SIN ACTIVIDAD TODAVÍA' });
+
+  $('errors-list').innerHTML = m.recent_errors.reverse().map(e => `
+    <div class="item sev3"><div class="t">${esc(e.where)}</div><div class="d">${esc(e.error)}</div>
+      <div class="meta">${new Date(e.ts * 1000).toLocaleTimeString('es-ES')}</div></div>`).join('') || '<p class="muted">Sin errores.</p>';
+  $('ext-links').innerHTML = enlace('Grafana', m.links.grafana) + enlace('Prometheus', m.links.prometheus);
 }
 
-/* ---------------------------------------------------------------- ciclo */
-async function refreshTab() {
-  try {
-    if (state.tab === "general") await loadGeneral();
-    else if (state.tab === "material") await loadMaterial();
-    else if (state.tab === "incidencias") await loadIncidents();
-    else if (state.tab === "consulta") await loadDocs();
-    await loadMonitor();
-  } catch (e) {
-    if (e && e.status === 503) { $("ticker").textContent = "PRIMER CICLO DE INGESTA EN CURSO · ESPERE UNOS SEGUNDOS…"; setLamp("lamp-data", "warn"); }
-    else console.error(e);
-  }
+// Solo se pone el enlace si el servidor ha comprobado que es el de este proyecto
+function enlace(nombre, x) {
+  if (x?.url) return `<div><a href="${esc(x.url)}" target="_blank" rel="noopener">${nombre}</a> <span class="muted">${esc(x.address)}</span></div>`;
+  return `<div>${nombre}: <span class="muted">${esc(x ? `${x.note} (${x.address})` : 'sin comprobar')}</span></div>`;
 }
-async function waitReady() {
-  // Evita peticiones que devolverian 503 mientras el primer ciclo de ingesta esta en curso.
-  for (;;) {
-    try { const h = await API("/api/health"); if (h.status === "ok") return; } catch { /* servidor arrancando */ }
-    $("ticker").textContent = "PRIMER CICLO DE INGESTA EN CURSO · ESPERE UNOS SEGUNDOS…"; setLamp("lamp-data", "warn");
-    await new Promise((done) => setTimeout(done, 2000));
-  }
+
+// Pestañas y conexión con el servidor
+const VISTAS = { general: verGeneral, material: verMaterial, incidencias: verIncidencias, consulta: verConsulta, monitor: verSistema };
+let cargando = false, otraVez = false;
+
+async function recargar() {
+  // Si ya se está recargando esperamos a que termine
+  if (cargando) { otraVez = true; return; }
+  cargando = true;
+  do {
+    otraVez = false;
+    try { await VISTAS[pestana](); } catch (e) { console.error(e); }
+  } while (otraVez);
+  cargando = false;
 }
-initMap();
-waitReady().then(() => { refreshTab(); setInterval(refreshTab, REFRESH_MS); });
+
+function abrirPestana(nombre) {
+  pestana = nombre;
+  document.querySelectorAll('.keys .tab').forEach(b => b.classList.toggle('active', b.dataset.tab === nombre));
+  document.querySelectorAll('.tab-page').forEach(p => p.classList.toggle('active', p.id === `tab-${nombre}`));
+  recargar();
+}
+
+function conectar() {
+  $('ticker').textContent = 'CONECTANDO CON EL PUESTO DE MANDO…';
+  const es = new EventSource('/api/stream');
+  es.addEventListener('positions', e => recibirPosiciones(JSON.parse(e.data)));
+  es.addEventListener('cycle', e => {
+    const d = JSON.parse(e.data);
+    pintarCabecera(d.summary, d.engine);
+    if (rotulo) $('ticker').textContent = rotulo;
+    recargar();
+  });
+  es.onerror = () => {
+    piloto('lamp-data', 'warn');
+    $('ticker').textContent = 'SIN CONEXIÓN CON EL SERVIDOR · REINTENTANDO…';
+    // Si se cae la red el navegador lo vuelve a intentar, pero si el servidor da error tenemos que volver a conectar nosotros
+    if (es.readyState === EventSource.CLOSED) setTimeout(conectar, 5000);
+  };
+}
+
+document.querySelectorAll('.keys .tab').forEach(b => b.onclick = () => abrirPestana(b.dataset.tab));
+$('inc-all').onchange = recargar;
+let esperaBusqueda;
+$('unit-search').oninput = () => { clearTimeout(esperaBusqueda); esperaBusqueda = setTimeout(recargar, 350); };
+
+$('suggestions').innerHTML = CONSULTAS.map(c => `<button type="button">${esc(c)}</button>`).join('');
+document.querySelectorAll('#suggestions button').forEach(b => b.onclick = () => {
+  $('chat-input').value = b.textContent;
+  $('chat-form').requestSubmit();
+});
+$('chat-form').onsubmit = consultar;
+escribir('bot', 'PUESTO DE MANDO', 'Escriba su consulta o elija una de la lista.');
+
+setInterval(ponerHora, 1000);
+ponerHora();
+iniciarMapa();
+conectar();
